@@ -1,0 +1,8 @@
+[package]
+name = "pkm-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pkm-core = { path = "../pkm-core" }
