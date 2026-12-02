@@ -22,3 +22,12 @@ Todoist / TickTick의 할 일을 읽어 규칙에 따라 로컬 Obsidian 볼트�
 cargo build
 cargo test
 ```
+
+## 문서
+
+| 문서 | 내용 |
+|---|---|
+| [포커스 타이머 PRD](docs/focus-timer/PRD.md) | 제품 요구사항 |
+| [포커스 타이머 TRD](docs/focus-timer/TRD.md) | 기술 요구사항 |
+| [포커스 타이머 SDD](docs/focus-timer/SDD.md) | 소프트웨어 설계 |
+| [포커스 타이머 사용자 여정](docs/focus-timer/USER-JOURNEY.md) | 시나리오별 사용 흐름 |
