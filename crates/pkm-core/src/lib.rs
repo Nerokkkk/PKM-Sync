@@ -4,6 +4,9 @@
 /// 크레이트 이름. 워크스페이스 연결 확인용.
 pub const CRATE_NAME: &str = "pkm-core";
 
+pub mod clock;
+pub mod store;
+
 #[cfg(test)]
 mod tests {
     #[test]
