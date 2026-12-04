@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use pkm_core::store::{Store, SCHEMA_VERSION};
 use rusqlite::{params, Connection};
@@ -243,6 +245,7 @@ fn reopen_v1_does_not_rerun_migration() {
 
 const CHILD_ENV: &str = "PKM_KILL_CHILD_DB";
 const COMMITTED: &str = "PKM_COMMITTED";
+const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 자식 프로세스 역할. 직접 실행하지 않는다 (`store_survives_kill_after_confirm`가 띄움).
 /// 확정 세션과 outbox 행을 한 트랜잭션으로 커밋하고 표시를 출력한 뒤 죽을 때까지 기다린다.
@@ -258,10 +261,10 @@ fn kill_child_writer() {
     insert_outbox(&tx, sid, "44444444-4444-4444-8444-444444444444").unwrap();
     tx.commit().unwrap();
     let mut out = std::io::stdout();
-    writeln!(out, "{COMMITTED}").unwrap();
+    writeln!(out, "\n{COMMITTED}").unwrap();
     out.flush().unwrap();
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -283,15 +286,23 @@ fn store_survives_kill_after_confirm() {
         .spawn()
         .expect("자식 프로세스 실행");
 
+    // libtest가 "test kill_child_writer ... "를 줄바꿈 없이 먼저 찍으므로 contains로 찾는다.
+    // 자식이 멈춰도 테스트 전체가 걸리지 않게 별도 스레드에서 읽고 제한 시간을 둔다.
     let stdout = child.stdout.take().unwrap();
-    let committed = BufReader::new(stdout)
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| line.trim() == COMMITTED);
-    // 커밋 직후 강제 종료 (이미 죽었으면 오류 무시 대신 결과만 확인)
-    let _ = child.kill();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let found = BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.contains(COMMITTED));
+        // 수신 측이 이미 시간 초과로 끝났으면 보낼 곳이 없어도 괜찮다.
+        tx.send(found).ok();
+    });
+    let committed = rx.recv_timeout(CHILD_TIMEOUT).unwrap_or(false);
+    // 커밋 직후 강제 종료. 이미 끝난 자식이면 kill이 실패할 수 있어 결과는 committed로 판단한다.
+    child.kill().ok();
     child.wait().unwrap();
-    assert!(committed, "자식이 커밋 표시 전에 끝남");
+    assert!(committed, "자식이 제한 시간 안에 커밋 표시를 내지 못함");
 
     let store = Store::open(&path).unwrap();
     assert_eq!(count(store.conn(), "sessions"), 1);
