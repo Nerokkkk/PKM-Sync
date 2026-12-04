@@ -39,8 +39,15 @@ impl Store {
 /// 연결 설정: WAL, `synchronous=FULL`, 외래 키 검사.
 /// `synchronous=NORMAL`은 정전 때 마지막 체크포인트 뒤 커밋이 되돌려질 수 있어 쓰지 않는다 (TRD 6장).
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
-    // journal_mode는 결과 행을 돌려주므로 값을 읽어 버린다.
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    // 파일 시스템이 WAL을 지원하지 않거나 :memory: 이면 다른 모드로 남는다. 그대로 쓰면
+    // 내구성 전제가 깨지므로 돌려받은 모드를 확인해 오류로 알린다.
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some(format!("WAL 모드를 켜지 못했습니다 (journal_mode={mode})")),
+        ));
+    }
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     Ok(())

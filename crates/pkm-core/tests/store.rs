@@ -118,6 +118,13 @@ fn connection_uses_wal_and_synchronous_full() {
     assert_eq!(sync, 2, "synchronous=FULL은 2");
 }
 
+// 리뷰 수정: WAL을 켜지 못하면 조용히 넘어가지 않고 오류를 돌려준다.
+#[test]
+fn open_fails_when_wal_unavailable() {
+    // :memory: DB는 journal_mode가 memory로 남아 WAL이 될 수 없다.
+    assert!(Store::open(Path::new(":memory:")).is_err());
+}
+
 // ---- 기준 4 ----
 
 #[test]

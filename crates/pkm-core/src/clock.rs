@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 
 /// 현재 시각(UTC)을 돌려주는 시계.
 pub trait Clock: Send + Sync {
+    /// 현재 시각(UTC).
     fn now(&self) -> DateTime<Utc>;
 }
 
@@ -25,6 +26,7 @@ pub struct FakeClock {
 }
 
 impl FakeClock {
+    /// `now`를 시작 시각으로 하는 시계를 만든다.
     pub fn new(now: DateTime<Utc>) -> Self {
         Self {
             now: Mutex::new(now),

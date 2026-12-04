@@ -1,5 +1,4 @@
-//! pkm-core: 공통 라이브러리 (TaskSource, 설정, 노트 경로 규칙, 저장소).
-//! 아직 기능 없음. 뼈대만 존재.
+//! pkm-core: 공통 라이브러리 (시계, SQLite 저장소. 이후 TaskSource, 설정, 노트 경로 규칙).
 
 /// 크레이트 이름. 워크스페이스 연결 확인용.
 pub const CRATE_NAME: &str = "pkm-core";
