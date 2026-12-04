@@ -1,6 +1,6 @@
 # 포커스 타이머 소프트웨어 설계 문서 (SDD, Software Design Document)
 
-> 버전: 0.3 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
+> 버전: 0.4 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
 > 관련 문서: [PRD](./PRD.md) · [TRD](./TRD.md) · [사용자 여정](./USER-JOURNEY.md)
 
 ## 목차
@@ -279,9 +279,12 @@ pub fn transition(s: &State, e: TimerEvent, now: DateTime<Utc>)
     -> (State, Vec<Effect>);
 
 // focus-timer::retro
-/// 주차 번호: 주는 week_start부터 7일, 1월 1일이 든 주가 W01.
-/// 반환 (YYYY, WW). YYYY는 그 주의 마지막 날이 속한 해. 파일명은 "{YYYY}-W{WW:02}.md"
-pub fn week_number(date: NaiveDate, week_start: Weekday) -> (i32, u32);
+/// 주간 회고 파일명: 실행 시각(로컬) 날짜의 ISO 8601 주차 ("2026-W49.md").
+/// chrono의 iso_week()를 사용하고 직접 계산하지 않음. week_start 설정은 쓰지 않음
+pub fn weekly_file_name(run_date: NaiveDate) -> String {
+    let w = run_date.iso_week();
+    format!("{}-W{:02}.md", w.year(), w.week())
+}
 
 pub fn comment_text(minutes: u32) -> String {
     format!("실제 작업시간: {minutes}분")
@@ -416,7 +419,7 @@ sequenceDiagram
     P->>RT: 생성
     RT->>DB: 기간 = 직전 period_end ~ 지금, confirmed이면서 retro_sessions에 없는 세션 집계 ((task_id, due_date)별 계획·실제 합산)
     RT->>DB: 미확정(confirming, auto_closed) 세션 건수 조회
-    RT->>V: 파일명 2026-W49.md (주차 규칙), 같은 경로에 파일이 있으면 번호를 붙여 새 파일로 저장
+    RT->>V: 파일명 2026-W49.md (ISO 주차), 같은 경로에 파일이 있으면 번호를 붙여 새 파일로 저장
     RT->>DB: 한 트랜잭션: retro_runs INSERT (period_start, period_end, path) + 집계한 세션의 retro_sessions INSERT
 ```
 
@@ -464,14 +467,14 @@ pomodoro_minutes = 25
 show_overdue = false           # 마지막 체크 상태 기억
 
 [retro]
-week_start = "Sun"                # 주간 기준 요일(한 주의 시작 요일). 주차 번호·첫 실행 기간에 사용
+week_start = "Sun"                # 주간 기준 요일(한 주의 시작 요일). 첫 실행의 기간 시작에만 사용 (파일 번호는 ISO 주차라 무관)
 
 [retro.weekly]
 enabled = true
 weekday = "Sat"                # 실행 요일 (설정 화면에서 변경)
 time = "21:50"                 # 실행 시각 (설정 화면에서 변경)
 path = ""                      # 볼트 안 폴더 경로
-title_format = "{YYYY}-W{WW}"  # 파일명 2026-W48.md (WW 두 자리)
+title_format = "{YYYY}-W{WW}"  # ISO 주차, 파일명 2026-W49.md (WW 두 자리)
 
 [retro.monthly]
 enabled = true
@@ -530,9 +533,9 @@ title_format = "TBD"
 | `store_survives_kill_after_confirm` | 확정·outbox 추가 직후 강제 종료해도 다음 실행에 세션·outbox 유지 (`synchronous=FULL`) |
 | `retro_period_no_gap` | 연속한 두 회고 기간 사이에 빠지는 세션 없음 (경계 시각 세션은 한 기간에만) |
 | `retro_includes_late_confirmed` | 실행 때 미확정이던 세션은 "미확정 N건"으로만 표시되고, 확정 뒤 다음 리포트에 "늦게 확정"으로 포함. 두 리포트에 중복 집계되지 않음 (`retro_sessions`) |
-| `retro_week_number_sunday_start` | 일요일 시작 주차: 2026-11-28 → `2026-W48`, 2026-12-26 → `2026-W52`, 2026-12-27~2027-01-02 주 → `2027-W01`, 2027-01-03~09 → `2027-W02`, 2022-12-31 → `2022-W53`, 2023-01-01(일) → `2023-W01`. 두 자리 채움(`W01`) |
+| `retro_week_number_iso` | ISO 주차 파일명 (`weekly_file_name`): 2026-11-28 → `2026-W48`, 2026-12-05 → `2026-W49`, 2026-12-26 → `2026-W52`, **2027-01-02 → `2026-W53`**, 2027-01-09 → `2027-W01`, 2023-01-01(일) → `2022-W52`, 2020-12-31 → `2020-W53`(53주 해). 두 자리 채움, `week_start` 설정과 무관 |
 | `retro_weekly_default_sat_2150` | 기본 설정이면 주간 회고는 토요일 21:50에 실행되고 `week_start`는 일요일. 첫 실행 기간은 직전 일요일 00:00부터 |
-| `retro_week_start_change` | 주간 기준 요일을 바꾼 뒤 만드는 파일부터 새 규칙, 이름이 겹치면 ` (2)`로 저장하고 기존 파일 불변 |
+| `retro_week_start_first_run` | `week_start`(일요일·월요일 등)에 따라 첫 실행 `period_start`만 달라지고 파일명은 같음 |
 | `retro_never_overwrites` | 같은 경로 파일이 있으면 ` (2)`, ` (3)`으로 새 이름 저장, 기존 파일 내용 불변 |
 | `retro_groups_recurring_by_due` | 같은 할 일의 여러 세션은 합산, 반복 할 일은 `(task_id, due_date)`별로 분리 |
 | `retro_last_friday` | 2026~2028년 월·분기 마지막 금요일 표 대조 |
