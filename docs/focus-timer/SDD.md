@@ -1,6 +1,6 @@
 # 포커스 타이머 소프트웨어 설계 문서 (SDD, Software Design Document)
 
-> 버전: 0.1 (초안) · 작성일: 2026-12-02 · 상태: 검토 대기
+> 버전: 0.2 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
 > 관련 문서: [PRD](./PRD.md) · [TRD](./TRD.md) · [사용자 여정](./USER-JOURNEY.md)
 
 ## 목차
@@ -28,7 +28,8 @@
 
 - **순수 로직**(상태 기계, 시간 계산, 정렬, 회고 일정)은 `focus-timer`·`pkm-core`에 두고, **윈도우 의존 코드**는 새 바이너리 크레이트 `pkm-tray`에만 둡니다. 그래서 핵심 로직은 리눅스 CI에서도 테스트됩니다.
 - 모든 입력(단축키, 잠금, 무입력, 종료)은 `TimerEvent`로 바뀌어 **하나의 명령 채널**로 상태 기계에 들어갑니다. 상태 기계는 시계를 주입받아 결정적으로 동작합니다.
-- 상태 전이마다 SQLite에 저장하고, Todoist 댓글은 **outbox** 테이블을 거쳐 전송합니다.
+- 상태 전이마다 SQLite에 저장하고, Todoist 댓글은 **outbox** 테이블을 거쳐 전송합니다. 행마다 요청 ID가 있어 재시도해도 댓글이 중복되지 않습니다.
+- 일시정지를 뺀 시간이 1분 미만인 세션은 상태 기계가 자동으로 버립니다(`Discard`). 확인 팝업 버튼은 [기록] [수정] [버리기]입니다.
 
 ## 2. 크레이트·모듈 구조
 
@@ -119,13 +120,16 @@ stateDiagram-v2
     Idle --> Running: Start(task)
     Running --> Paused: Pause(수동) / AutoPause(잠금·보호기·절전·무입력)
     Paused --> Running: Resume
-    Running --> Confirming: Stop
-    Paused --> Confirming: Stop
+    Running --> Confirming: Stop (1분 이상)
+    Paused --> Confirming: Stop (1분 이상)
+    Running --> Idle: Stop (1분 미만) 자동 버림
+    Paused --> Idle: Stop (1분 미만) 자동 버림
     Running --> Closed: Shutdown(시각)
     Paused --> Closed: Shutdown(시각)
-    Closed --> Confirming: 다음 실행 시 복구
+    Closed --> Confirming: 다음 실행 시 복구 (1분 이상)
+    Closed --> Idle: 다음 실행 시 복구 (1분 미만) 자동 버림
     Confirming --> Idle: Confirm(분, 완료여부) → DB 확정 + outbox
-    Confirming --> Idle: Discard (기록 안 함, 확인 후)
+    Confirming --> Idle: Discard → discarded, outbox 없음
 ```
 
 | 현재 상태 | 이벤트 | 다음 상태 | 부수 효과 |
@@ -136,10 +140,17 @@ stateDiagram-v2
 | Paused | AutoPause | Paused | 무시 |
 | Paused | Unlock / ScreenSaverEnd | Paused | "일시정지 중: [할 일]" 지속 알림 |
 | Paused | Resume | Running | `pauses.end_at` 기록 |
-| Running/Paused | Stop | Confirming | `end_at` 기록, 확인 팝업 |
-| Running/Paused | Shutdown(at) | Closed | `end_at = at`, `status=auto_closed` |
-| Confirming | Confirm(minutes, complete) | Idle | `confirmed_minutes` 저장, outbox에 댓글(+완료) 추가 |
+| Running/Paused | Stop | Confirming | 열린 일시정지 구간을 `at`으로 닫고 `end_at` 기록. 일시정지를 뺀 시간 ≥ 60초면 확인 팝업 [기록] [수정] [버리기] |
+| Running/Paused | Stop (일시정지 제외 60초 미만) | Idle | 자동 버림: `status=discarded`, outbox 없음, 짧은 알림 "1분 미만이라 기록하지 않았습니다" |
+| Running | Shutdown(at) | Closed | `end_at = at`, `status=auto_closed` |
+| Paused | Shutdown(at) | Closed | `end_at = 일시정지 시작 시각`, **열린 `pauses` 행도 같은 시각으로 닫음**, `status=auto_closed` (정전 복구와 같은 규칙) |
+| Closed | 다음 실행 시 복구 | Confirming | 일시정지 제외 60초 이상이면 복구 확인 팝업 |
+| Closed | 다음 실행 시 복구 (60초 미만) | Idle | 자동 버림 (위와 같음) |
+| Confirming | Confirm(minutes, complete) | Idle | `confirmed_minutes` 저장, outbox에 댓글(+완료) 추가 (각 행에 `request_id`). [수정]도 같은 이벤트 |
+| Confirming | Discard | Idle | `status=discarded`, outbox 추가 없음 |
 | Idle | Pause/Resume/Stop | Idle | "진행 중인 작업 없음" 알림(짧게) |
+
+- 반복 할 일이면 확인 팝업의 완료 체크박스 문구는 "이번 회차 완료"입니다(`sessions.is_recurring`).
 
 - 상태 전이는 순수 함수 `fn transition(state, event, now) -> (State, Vec<Effect>)`로 구현하고, `Effect`(DB 쓰기, 알림, UI 열기)는 서비스가 실행합니다.
 
@@ -148,7 +159,7 @@ stateDiagram-v2
 ```mermaid
 erDiagram
     SESSIONS ||--o{ PAUSES : has
-    SESSIONS ||--o| OUTBOX : produces
+    SESSIONS ||--o{ OUTBOX : produces
     SESSIONS {
         integer id PK
         text source "todoist"
@@ -156,6 +167,8 @@ erDiagram
         text task_title
         text project_name
         integer planned_minutes "nullable"
+        text due_date "회차, 할 일 예정일 nullable"
+        integer is_recurring "0/1"
         text started_at "UTC"
         text ended_at "nullable"
         text status "running|paused|auto_closed|confirming|confirmed|discarded"
@@ -179,14 +192,17 @@ erDiagram
         integer id PK
         integer session_id FK
         text kind "comment|close_task"
+        text request_id "UUID, 행 생성 때 한 번, 재시도 때 같은 값"
         text payload "JSON"
+        text created_at
         integer attempts
         text next_try_at
         text last_error
     }
     RETRO_RUNS {
         text kind "weekly|monthly|quarterly"
-        text period_key "2026-W49 등"
+        text period_start "직전 같은 종류 실행 시각, 첫 실행은 달력 기간 시작"
+        text period_end "이번 실행 시각"
         text generated_at
         text path
     }
@@ -194,10 +210,10 @@ erDiagram
 
 | 테이블 | 핵심 제약 |
 |---|---|
-| `sessions` | 진행 중(`running`/`paused`)은 최대 1개 (부분 고유 인덱스) |
+| `sessions` | 진행 중(`running`/`paused`)은 최대 1개 (부분 고유 인덱스). `discarded`는 로컬에만 남고 outbox가 없음. `due_date`는 회고에서 `(task_id, due_date)` 묶음에 사용 |
 | `active_session` | 행 1개. 하트비트 전용으로 쓰기 부담 최소화 |
-| `outbox` | 성공 시 삭제, `attempts`와 `next_try_at`으로 백오프 |
-| `retro_runs` | `(kind, period_key)` 기본 키 → 중복 생성 방지 |
+| `outbox` | 성공 시 삭제, `attempts`와 `next_try_at`으로 백오프. `request_id` 고유. 한 세션은 `comment` 1행 + (완료 체크 시) `close_task` 1행이며, `close_task`는 같은 세션의 `comment` 행이 없어진(성공한) 뒤에만 전송 |
+| `retro_runs` | `(kind, period_start)` 기본 키 → 중복 생성 방지. 기간은 `[period_start, period_end)`이고 다음 실행의 `period_start`는 이번 `period_end`. `path`는 실제 저장 경로(번호가 붙었으면 그 이름) |
 
 ## 6. 핵심 인터페이스
 
@@ -210,7 +226,10 @@ pub trait Clock: Send + Sync {
 pub trait TaskSource: Send + Sync {
     fn today(&self) -> Result<Vec<Task>>;
     fn overdue(&self) -> Result<Vec<Task>>;
-    fn add_comment(&self, task_id: &str, content: &str) -> Result<()>;
+    /// request_id: 재시도 때 같은 값. 중복 방지 헤더 지원은 구현 시 확인
+    fn add_comment(&self, task_id: &str, content: &str, request_id: &str) -> Result<()>;
+    /// 헤더 미지원 시 재시도 전 중복 확인용
+    fn comments(&self, task_id: &str) -> Result<Vec<Comment>>;
     fn close_task(&self, task_id: &str) -> Result<()>;
 }
 
@@ -219,7 +238,7 @@ pub struct Task {
     pub title: String,
     pub project: String,
     pub priority: Priority,          // P1..P4
-    pub due: Option<Due>,            // date 또는 datetime
+    pub due: Option<Due>,            // date 또는 datetime, is_recurring 포함
     pub planned_minutes: Option<u32>,
 }
 
@@ -303,22 +322,39 @@ sequenceDiagram
     participant TD as Todoist
     U->>W: Ctrl+Alt+S
     W->>S: Stop
-    S->>DB: ended_at, status=confirming
-    S-->>W: 확인 팝업 "실제 작업시간 100분 기록할까요?"
-    alt 예
-        U->>W: [예] (+완료 체크 여부)
-    else 아니오
-        U->>W: [아니오] → 분 입력 → [확인]
+    S->>DB: 열린 일시정지 닫기, ended_at
+    alt 일시정지 제외 1분 미만
+        S->>DB: status=discarded (outbox 없음)
+        S-->>W: 짧은 알림 "1분 미만이라 기록하지 않았습니다"
+    else 1분 이상
+        S->>DB: status=confirming
+        S-->>W: 확인 팝업 "실제 작업시간 100분 기록할까요?" 기록 수정 버리기
+        alt 기록
+            U->>W: [기록] (+완료 체크 여부)
+            W->>S: Confirm(계산값, complete)
+        else 수정
+            U->>W: [수정] → 계산값이 채워진 분 입력 → [확인]
+            W->>S: Confirm(입력값, complete)
+        else 버리기
+            U->>W: [버리기]
+            W->>S: Discard
+            S->>DB: status=discarded (outbox 없음)
+        end
     end
-    W->>S: Confirm(minutes, complete)
-    S->>DB: confirmed_minutes, outbox INSERT (같은 트랜잭션)
-    S->>N: 전송 요청
-    N->>TD: POST comments "실제 작업시간: 100분"
-    opt 완료 체크
-        N->>TD: POST tasks/{id}/close
+    opt Confirm인 경우
+        S->>DB: confirmed_minutes, outbox INSERT (comment, close_task 각자 request_id, 같은 트랜잭션)
+        S->>N: 전송 요청
+        N->>TD: POST comments "실제 작업시간: 100분" (같은 request_id로 재시도)
+        N->>DB: comment 행 DELETE (실패 시 attempts+1, 백오프)
+        opt 완료 체크, comment 성공 뒤에만
+            N->>TD: POST tasks/{id}/close
+            N->>DB: close_task 행 DELETE
+        end
     end
-    N->>DB: outbox DELETE (실패 시 attempts+1, 백오프)
 ```
+
+- 응답이 끊겨 재시도할 때는 헤더 지원 여부([TRD 5](./TRD.md#5-todoist-api-요구사항))에 따라 같은 `request_id`를 보내거나, 보내기 전에 해당 할 일의 댓글을 조회해 행 생성 시각 이후의 같은 내용 댓글이 있으면 성공으로 처리합니다.
+- 같은 할 일을 다시 집중하면 새 세션이 되어 댓글이 하나 더 달립니다(합산은 회고).
 
 ### 7-4. 비정상 종료 복구
 
@@ -331,12 +367,17 @@ sequenceDiagram
     W->>R: 시작 시 점검
     R->>DB: running/paused 세션 조회
     alt 진행 중 세션 있음 (강제 종료·정전)
-        R->>DB: ended_at = last_heartbeat (일시정지 중이면 일시정지 시작), status=auto_closed
+        R->>DB: ended_at = last_heartbeat (일시정지 중이면 일시정지 시작), 열린 pauses도 같은 시각으로 닫음, status=auto_closed
     end
     R->>DB: auto_closed / confirming 세션 조회
-    R-->>W: 확인 팝업 "이전 세션 [할 일] 63분으로 자동 마감됨. 기록할까요?"
-    U->>W: 예 / 아니오(직접 입력)
-    W->>DB: 확정 + outbox
+    alt 일시정지 제외 1분 미만
+        R->>DB: status=discarded (outbox 없음)
+        R-->>W: 짧은 알림
+    else 1분 이상
+        R-->>W: 확인 팝업 "이전 세션 [할 일] 63분으로 자동 마감됨. 기록할까요?" 기록 수정 버리기
+        U->>W: [기록] / [수정](분 입력) / [버리기]
+        W->>DB: 확정 + outbox (버리기는 discarded만)
+    end
 ```
 
 ### 7-5. 회고 생성
@@ -349,11 +390,11 @@ sequenceDiagram
     participant V as 저장 경로
     P->>RT: 지금 실행할 회고?
     RT->>DB: retro_runs 조회
-    RT-->>P: weekly 2026-W49 미생성
+    RT-->>P: weekly 미생성 (직전 실행 2026-11-27 15:00)
     P->>RT: 생성
-    RT->>DB: 기간 내 confirmed 세션 집계 (할 일별 계획·실제)
-    RT->>V: 마크다운 저장 (제목·본문 템플릿 TBD)
-    RT->>DB: retro_runs INSERT
+    RT->>DB: 기간 = 직전 period_end ~ 지금, 시작 시각이 기간 안인 confirmed 세션 집계 ((task_id, due_date)별 계획·실제 합산)
+    RT->>V: 같은 경로에 파일이 있으면 이름 뒤에 번호를 붙여 새 파일로 저장 (제목·본문 템플릿 TBD)
+    RT->>DB: retro_runs INSERT (period_start, period_end, path)
 ```
 
 ## 8. 할 일 정렬 알고리즘
@@ -431,6 +472,8 @@ title_format = "TBD"
 | DB 쓰기 실패 | 타이머 시작 거부, 오류 알림 (기록 없는 타이머 금지) |
 | 토스트 실패 | 자체 최상위 창으로 대체 |
 | 회고 경로 없음/쓰기 불가 | 알림, 다음 점검 때 재시도 |
+| 회고 파일 이름 충돌 | 덮어쓰지 않고 ` (2)`, ` (3)`… 중 첫 빈 이름으로 저장 |
+| 댓글 전송 응답 유실(시간 초과) | 같은 `request_id`로 재시도하거나 재시도 전 댓글 조회로 중복 확인 |
 
 ## 11. 테스트 설계
 
@@ -438,7 +481,7 @@ title_format = "TBD"
 |---|---|
 | `transition_*` | 표 4의 모든 전이와 무시되는 이벤트 |
 | `duration_excludes_pauses` | 일시정지 구간 차감 |
-| `rounding_rules` | 29초→0분→최소 1분, 30초 올림 |
+| `rounding_rules` | 60초 미만은 버림(기록 안 함), 60초→1분, 89초→1분, 90초→2분 |
 | `idle_pause_backdates` | 무입력 일시정지가 마지막 입력 시각으로 소급 |
 | `recovery_uses_heartbeat` | 진행 중 세션 → 하트비트로 마감 |
 | `recovery_when_paused` | 일시정지 중 강제 종료 → 일시정지 시작 시각으로 마감 |
@@ -446,6 +489,14 @@ title_format = "TBD"
 | `picker_sort_and_divider` | 중요도→시각→가나다 정렬, 시각 동률·없음 처리, 구분선 위치 |
 | `comment_format` | 정확히 `실제 작업시간: N분` |
 | `outbox_retry_backoff` | 실패 시 재시도 간격 증가, 성공 시 삭제 |
+| `outbox_no_duplicate_comment` | 서버는 성공했지만 응답이 유실된 뒤 재시도해도 댓글 1개 (같은 `request_id` 또는 조회 확인) |
+| `outbox_close_after_comment` | `close_task`는 같은 세션의 `comment` 성공 뒤에만 전송 |
+| `shutdown_while_paused_closes_pause` | 일시정지 중 종료 시 종료 시각 = 일시정지 시작 시각, 열린 구간이 닫혀 시간이 부풀거나 음수가 되지 않음 |
+| `discard_writes_no_comment` | [버리기]·1분 미만 자동 버림 시 outbox에 아무것도 추가되지 않고 `discarded`로 남음 |
+| `store_survives_kill_after_confirm` | 확정·outbox 추가 직후 강제 종료해도 다음 실행에 세션·outbox 유지 (`synchronous=FULL`) |
+| `retro_period_no_gap` | 연속한 두 회고 기간 사이에 빠지는 세션 없음, 세션은 시작 시각 기준 한 기간에만 포함 |
+| `retro_never_overwrites` | 같은 경로 파일이 있으면 ` (2)`, ` (3)`으로 새 이름 저장, 기존 파일 내용 불변 |
+| `retro_groups_recurring_by_due` | 같은 할 일의 여러 세션은 합산, 반복 할 일은 `(task_id, due_date)`별로 분리 |
 | `retro_last_friday` | 2026~2028년 월·분기 마지막 금요일 표 대조 |
 | `retro_catch_up_once` | 놓친 회고를 한 번만 생성 |
 | 수동 점검표 | 잠금, 화면 보호기, 절전, 윈도우 종료, 작업 관리자 강제 종료, 알림 지속 |
