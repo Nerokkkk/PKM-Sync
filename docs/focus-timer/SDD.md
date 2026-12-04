@@ -1,6 +1,6 @@
 # 포커스 타이머 소프트웨어 설계 문서 (SDD, Software Design Document)
 
-> 버전: 0.2 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
+> 버전: 0.3 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
 > 관련 문서: [PRD](./PRD.md) · [TRD](./TRD.md) · [사용자 여정](./USER-JOURNEY.md)
 
 ## 목차
@@ -58,7 +58,7 @@ flowchart TB
         OUT[outbox]
         CFG[config]
         CLK[clock::Clock]
-        NOTE[vault::read_property]
+        NOTE[vault::read_property<br/>2단계 이후]
     end
     MAIN --> SVC
     WINEV --> SVC
@@ -76,7 +76,7 @@ flowchart TB
 
 | 크레이트 | 종류 | 윈도우 의존 | 책임 |
 |---|---|---|---|
-| `pkm-core` | lib | 없음 | Todoist 클라이언트, SQLite, outbox, 설정, 시계, 노트 속성 읽기 |
+| `pkm-core` | lib | 없음 | Todoist 클라이언트, SQLite, outbox, 설정, 시계, 노트 속성 읽기(PKM Sync 설계 뒤, 1단계 제외) |
 | `focus-timer` | lib | 없음 | 상태 기계, 시간 계산, 정렬, 복구, 회고 |
 | `pkm-sync` | lib | 없음 | (별도 기능) 노트 생성 |
 | `pkm-tray` | bin | 있음 | 이벤트 수집, UI, 알림, 트레이 |
@@ -109,7 +109,7 @@ flowchart LR
     S -->|전송 요청| O
 ```
 
-- `WM_ENDSESSION`은 메인 스레드에서 **동기적으로** 워커에 마감 명령을 보내고 완료 응답(최대 3초)을 기다립니다.
+- 세션 마감은 **`WM_ENDSESSION`(종료 확정, `wParam`=TRUE)에서만** 합니다. 메인 스레드가 **동기적으로** 워커에 마감 명령을 보내고 완료 응답(최대 3초)을 기다립니다. `WM_QUERYENDSESSION`에서는 마감하지 않고 종료를 허용(`TRUE`)만 응답합니다. 다른 앱이 종료를 취소하면 `WM_ENDSESSION(FALSE)`가 오며 이때도 마감하지 않습니다.
 - 네트워크 호출은 워커를 막지 않습니다. 워커는 DB 기록까지만 책임집니다.
 
 ## 4. 타이머 상태 기계
@@ -121,6 +121,8 @@ stateDiagram-v2
     Running --> Paused: Pause(수동) / AutoPause(잠금·보호기·절전·무입력)
     Paused --> Running: Resume
     Running --> Confirming: Stop (1분 이상)
+    Running --> Confirming: StopAndStart(새 할 일 보관)
+    Paused --> Confirming: StopAndStart(새 할 일 보관)
     Paused --> Confirming: Stop (1분 이상)
     Running --> Idle: Stop (1분 미만) 자동 버림
     Paused --> Idle: Stop (1분 미만) 자동 버림
@@ -130,13 +132,16 @@ stateDiagram-v2
     Closed --> Idle: 다음 실행 시 복구 (1분 미만) 자동 버림
     Confirming --> Idle: Confirm(분, 완료여부) → DB 확정 + outbox
     Confirming --> Idle: Discard → discarded, outbox 없음
+    Confirming --> Running: Confirm / Discard 이고 보관한 새 할 일이 있으면 그 할 일로 새 세션 시작
 ```
 
 | 현재 상태 | 이벤트 | 다음 상태 | 부수 효과 |
 |---|---|---|---|
 | Idle | Start(task) | Running | 세션 생성, `active_session` 기록 |
-| Running | Start(other) | (변화 없음) | "현재 작업 종료 후 시작?" 질문 |
-| Running | Pause / AutoPause(reason, at) | Paused | `pauses` 행 추가 (`at` 소급 가능), AutoPause면 지속 알림 |
+| Running/Paused | Start(other) | (변화 없음) | 선택 팝업에서 새 할 일을 고른 경우. "현재 작업을 종료하고 [새 할 일]을 시작할까요?" 질문. [아니오]면 그대로 |
+| Running/Paused | StopAndStart(other) | Confirming (`next = other`) | 위 질문에 [예]. Stop과 같이 `end_at` 기록(열린 일시정지 구간 닫기) 후 확인 팝업. **다음에 시작할 할 일 `other`를 Confirming 상태가 들고 있음** |
+| Running/Paused | StopAndStart(other), 일시정지 제외 60초 미만 | Running (`other`) | 현재 세션 자동 버림 후 바로 새 세션 시작 |
+| Running | Pause / AutoPause(reason, at) | Paused | `pauses` 행 추가. 무입력이면 `at` = max(마지막 입력, 세션 시작, 직전 재개)로 **제한**해 소급 (그 앞으로 가지 않음). AutoPause면 지속 알림 |
 | Paused | AutoPause | Paused | 무시 |
 | Paused | Unlock / ScreenSaverEnd | Paused | "일시정지 중: [할 일]" 지속 알림 |
 | Paused | Resume | Running | `pauses.end_at` 기록 |
@@ -146,8 +151,9 @@ stateDiagram-v2
 | Paused | Shutdown(at) | Closed | `end_at = 일시정지 시작 시각`, **열린 `pauses` 행도 같은 시각으로 닫음**, `status=auto_closed` (정전 복구와 같은 규칙) |
 | Closed | 다음 실행 시 복구 | Confirming | 일시정지 제외 60초 이상이면 복구 확인 팝업 |
 | Closed | 다음 실행 시 복구 (60초 미만) | Idle | 자동 버림 (위와 같음) |
-| Confirming | Confirm(minutes, complete) | Idle | `confirmed_minutes` 저장, outbox에 댓글(+완료) 추가 (각 행에 `request_id`). [수정]도 같은 이벤트 |
-| Confirming | Discard | Idle | `status=discarded`, outbox 추가 없음 |
+| Confirming | Confirm(minutes, complete) | Idle (`next`가 있으면 Running) | `confirmed_minutes` 저장, outbox에 댓글(+완료) 추가 (각 행에 `request_id`). [수정]도 같은 이벤트. `next`가 있으면 이어서 그 할 일로 새 세션 시작 |
+| Confirming | Discard | Idle (`next`가 있으면 Running) | `status=discarded`, outbox 추가 없음. `next`가 있으면 새 세션 시작 |
+| Confirming | Start / Pause / Resume / Stop | Confirming | **무시하고 확인 팝업을 앞으로 가져옴** (`FocusConfirmDialog`). 새 세션을 시작하지 않음 |
 | Idle | Pause/Resume/Stop | Idle | "진행 중인 작업 없음" 알림(짧게) |
 
 - 반복 할 일이면 확인 팝업의 완료 체크박스 문구는 "이번 회차 완료"입니다(`sessions.is_recurring`).
@@ -160,6 +166,8 @@ stateDiagram-v2
 erDiagram
     SESSIONS ||--o{ PAUSES : has
     SESSIONS ||--o{ OUTBOX : produces
+    SESSIONS ||--o{ RETRO_SESSIONS : counted_in
+    RETRO_RUNS ||--o{ RETRO_SESSIONS : includes
     SESSIONS {
         integer id PK
         text source "todoist"
@@ -206,6 +214,11 @@ erDiagram
         text generated_at
         text path
     }
+    RETRO_SESSIONS {
+        text kind "weekly|monthly|quarterly"
+        integer session_id FK
+        text period_start "집계된 리포트"
+    }
 ```
 
 | 테이블 | 핵심 제약 |
@@ -213,6 +226,7 @@ erDiagram
 | `sessions` | 진행 중(`running`/`paused`)은 최대 1개 (부분 고유 인덱스). `discarded`는 로컬에만 남고 outbox가 없음. `due_date`는 회고에서 `(task_id, due_date)` 묶음에 사용 |
 | `active_session` | 행 1개. 하트비트 전용으로 쓰기 부담 최소화 |
 | `outbox` | 성공 시 삭제, `attempts`와 `next_try_at`으로 백오프. `request_id` 고유. 한 세션은 `comment` 1행 + (완료 체크 시) `close_task` 1행이며, `close_task`는 같은 세션의 `comment` 행이 없어진(성공한) 뒤에만 전송 |
+| `retro_sessions` | `(kind, session_id)` 기본 키 → 같은 세션이 같은 종류 리포트에 두 번 집계되지 않음. 리포트 저장 성공 뒤 `retro_runs` INSERT와 **같은 트랜잭션**에서 기록 |
 | `retro_runs` | `(kind, period_start)` 기본 키 → 중복 생성 방지. 기간은 `[period_start, period_end)`이고 다음 실행의 `period_start`는 이번 `period_end`. `path`는 실제 저장 경로(번호가 붙었으면 그 이름) |
 
 ## 6. 핵심 인터페이스
@@ -250,17 +264,24 @@ pub enum TimerEvent {
     Shutdown { at: DateTime<Utc> },
     Confirm { minutes: u32, complete_task: bool },
     Discard,
+    StopAndStart(Task),      // 진행 중 다른 할 일 시작: 종료 확인 뒤 이 할 일을 시작
 }
 
 pub enum Effect {
     Persist(StoreOp),
     Notify(Notice),          // 지속 알림 여부 포함
-    OpenConfirmDialog(ConfirmRequest),
+    OpenConfirmDialog(ConfirmRequest),   // next: Option<Task>를 들고 있음
+    FocusConfirmDialog,                  // Confirming 중 단축키: 팝업 앞으로
     EnqueueOutbox(OutboxItem),
 }
 
 pub fn transition(s: &State, e: TimerEvent, now: DateTime<Utc>)
     -> (State, Vec<Effect>);
+
+// focus-timer::retro
+/// 주차 번호: 주는 week_start부터 7일, 1월 1일이 든 주가 W01.
+/// 반환 (YYYY, WW). YYYY는 그 주의 마지막 날이 속한 해. 파일명은 "{YYYY}-W{WW:02}.md"
+pub fn week_number(date: NaiveDate, week_start: Weekday) -> (i32, u32);
 
 pub fn comment_text(minutes: u32) -> String {
     format!("실제 작업시간: {minutes}분")
@@ -355,6 +376,7 @@ sequenceDiagram
 
 - 응답이 끊겨 재시도할 때는 헤더 지원 여부([TRD 5](./TRD.md#5-todoist-api-요구사항))에 따라 같은 `request_id`를 보내거나, 보내기 전에 해당 할 일의 댓글을 조회해 행 생성 시각 이후의 같은 내용 댓글이 있으면 성공으로 처리합니다.
 - 같은 할 일을 다시 집중하면 새 세션이 되어 댓글이 하나 더 달립니다(합산은 회고).
+- 진행 중 다른 할 일을 고르면 `StopAndStart(task)`로 위 확인 흐름을 거친 뒤, 확인 결과(기록·수정·버리기)와 상관없이 보관해 둔 `task`로 새 세션을 시작합니다(`Start` 흐름 7-1은 선택 팝업 이후와 같음).
 
 ### 7-4. 비정상 종료 복구
 
@@ -390,11 +412,12 @@ sequenceDiagram
     participant V as 저장 경로
     P->>RT: 지금 실행할 회고?
     RT->>DB: retro_runs 조회
-    RT-->>P: weekly 미생성 (직전 실행 2026-11-27 15:00)
+    RT-->>P: weekly 미생성 (직전 실행 2026-11-28 21:50)
     P->>RT: 생성
-    RT->>DB: 기간 = 직전 period_end ~ 지금, 시작 시각이 기간 안인 confirmed 세션 집계 ((task_id, due_date)별 계획·실제 합산)
-    RT->>V: 같은 경로에 파일이 있으면 이름 뒤에 번호를 붙여 새 파일로 저장 (제목·본문 템플릿 TBD)
-    RT->>DB: retro_runs INSERT (period_start, period_end, path)
+    RT->>DB: 기간 = 직전 period_end ~ 지금, confirmed이면서 retro_sessions에 없는 세션 집계 ((task_id, due_date)별 계획·실제 합산)
+    RT->>DB: 미확정(confirming, auto_closed) 세션 건수 조회
+    RT->>V: 파일명 2026-W49.md (주차 규칙), 같은 경로에 파일이 있으면 번호를 붙여 새 파일로 저장
+    RT->>DB: 한 트랜잭션: retro_runs INSERT (period_start, period_end, path) + 집계한 세션의 retro_sessions INSERT
 ```
 
 ## 8. 할 일 정렬 알고리즘
@@ -406,6 +429,9 @@ flowchart TB
     S1 --> L[목록]
     S2 --> D[구분선] --> L
 ```
+
+- 오늘 목록과 기한 지난 목록을 합칠 때 **`id`로 중복을 제거**하고 오늘 목록을 우선합니다. 같은 할 일이 두 필터에 모두 나오는지는 Todoist 동작을 구현 시 확인합니다.
+- 각 목록은 쪽(cursor) 단위로 올 수 있으므로 `TaskSource` 구현이 끝까지 받아 하나로 합친 뒤 정렬합니다.
 
 정렬 키 (사용자 확인 2026-12-02):
 
@@ -437,12 +463,15 @@ pomodoro_minutes = 25
 [picker]
 show_overdue = false           # 마지막 체크 상태 기억
 
+[retro]
+week_start = "Sun"                # 주간 기준 요일(한 주의 시작 요일). 주차 번호·첫 실행 기간에 사용
+
 [retro.weekly]
 enabled = true
-weekday = "Fri"
-time = "15:00"
+weekday = "Sat"                # 실행 요일 (설정 화면에서 변경)
+time = "21:50"                 # 실행 시각 (설정 화면에서 변경)
 path = ""                      # 볼트 안 폴더 경로
-title_format = "TBD"
+title_format = "{YYYY}-W{WW}"  # 파일명 2026-W48.md (WW 두 자리)
 
 [retro.monthly]
 enabled = true
@@ -465,7 +494,7 @@ title_format = "TBD"
 
 | 상황 | 처리 |
 |---|---|
-| 단축키 등록 실패 | 트레이 경고 + 설정 화면에서 다른 조합 안내 |
+| 단축키 등록 실패 (`RegisterHotKey`) | 트레이 경고 + 설정 화면에서 다른 조합 안내. 프로그램 안에서만 처리되는 단축키와의 충돌은 감지 못 하고 우리 등록이 가로챔 (한계) |
 | Todoist 401 | 토큰 재입력 알림, outbox 보류 |
 | Todoist 429·5xx·네트워크 | outbox 백오프 재시도, 트레이 아이콘에 "미전송 N건" |
 | 할 일이 이미 삭제됨(404) | 댓글 포기, 로컬 기록은 유지, 알림 |
@@ -483,9 +512,14 @@ title_format = "TBD"
 | `duration_excludes_pauses` | 일시정지 구간 차감 |
 | `rounding_rules` | 60초 미만은 버림(기록 안 함), 60초→1분, 89초→1분, 90초→2분 |
 | `idle_pause_backdates` | 무입력 일시정지가 마지막 입력 시각으로 소급 |
+| `idle_backdate_clamped` | 마지막 입력이 세션 시작·직전 재개보다 앞서면 둘 중 늦은 시각으로 제한 (일시정지 시작 = 셋 중 가장 늦은 시각) |
 | `recovery_uses_heartbeat` | 진행 중 세션 → 하트비트로 마감 |
 | `recovery_when_paused` | 일시정지 중 강제 종료 → 일시정지 시작 시각으로 마감 |
 | `shutdown_closes_exactly` | Shutdown 이벤트 시각으로 마감 |
+| `transition_confirming_ignores_hotkeys` | Confirming 중 Start·Pause·Resume·Stop은 상태 변화 없이 `FocusConfirmDialog`만 |
+| `start_while_running_flow` | 진행 중 시작(다른 할 일) → 종료 질문 [예] → 확인 팝업 → [기록]·[버리기] 뒤 새 세션 시작. 1분 미만이면 확인 없이 바로 새 세션. [아니오]면 그대로 |
+| `picker_dedup_today_overdue` | 오늘·기한 지난 목록에 같은 id가 있으면 한 번만, 오늘 목록에 표시 |
+| `todoist_list_pagination` | (`mockito`) 목록 응답이 여러 쪽이면 끝까지 받아 합침, 쪽 넘김이 없는 응답도 동일 동작 |
 | `picker_sort_and_divider` | 중요도→시각→가나다 정렬, 시각 동률·없음 처리, 구분선 위치 |
 | `comment_format` | 정확히 `실제 작업시간: N분` |
 | `outbox_retry_backoff` | 실패 시 재시도 간격 증가, 성공 시 삭제 |
@@ -494,12 +528,16 @@ title_format = "TBD"
 | `shutdown_while_paused_closes_pause` | 일시정지 중 종료 시 종료 시각 = 일시정지 시작 시각, 열린 구간이 닫혀 시간이 부풀거나 음수가 되지 않음 |
 | `discard_writes_no_comment` | [버리기]·1분 미만 자동 버림 시 outbox에 아무것도 추가되지 않고 `discarded`로 남음 |
 | `store_survives_kill_after_confirm` | 확정·outbox 추가 직후 강제 종료해도 다음 실행에 세션·outbox 유지 (`synchronous=FULL`) |
-| `retro_period_no_gap` | 연속한 두 회고 기간 사이에 빠지는 세션 없음, 세션은 시작 시각 기준 한 기간에만 포함 |
+| `retro_period_no_gap` | 연속한 두 회고 기간 사이에 빠지는 세션 없음 (경계 시각 세션은 한 기간에만) |
+| `retro_includes_late_confirmed` | 실행 때 미확정이던 세션은 "미확정 N건"으로만 표시되고, 확정 뒤 다음 리포트에 "늦게 확정"으로 포함. 두 리포트에 중복 집계되지 않음 (`retro_sessions`) |
+| `retro_week_number_sunday_start` | 일요일 시작 주차: 2026-11-28 → `2026-W48`, 2026-12-26 → `2026-W52`, 2026-12-27~2027-01-02 주 → `2027-W01`, 2027-01-03~09 → `2027-W02`, 2022-12-31 → `2022-W53`, 2023-01-01(일) → `2023-W01`. 두 자리 채움(`W01`) |
+| `retro_weekly_default_sat_2150` | 기본 설정이면 주간 회고는 토요일 21:50에 실행되고 `week_start`는 일요일. 첫 실행 기간은 직전 일요일 00:00부터 |
+| `retro_week_start_change` | 주간 기준 요일을 바꾼 뒤 만드는 파일부터 새 규칙, 이름이 겹치면 ` (2)`로 저장하고 기존 파일 불변 |
 | `retro_never_overwrites` | 같은 경로 파일이 있으면 ` (2)`, ` (3)`으로 새 이름 저장, 기존 파일 내용 불변 |
 | `retro_groups_recurring_by_due` | 같은 할 일의 여러 세션은 합산, 반복 할 일은 `(task_id, due_date)`별로 분리 |
 | `retro_last_friday` | 2026~2028년 월·분기 마지막 금요일 표 대조 |
 | `retro_catch_up_once` | 놓친 회고를 한 번만 생성 |
-| 수동 점검표 | 잠금, 화면 보호기, 절전, 윈도우 종료, 작업 관리자 강제 종료, 알림 지속 |
+| 수동 점검표 | 잠금, 화면 보호기, 절전, 윈도우 종료(다른 앱이 종료를 취소한 경우 세션이 마감되지 않음), 작업 관리자 강제 종료, 알림 지속, 단축키 등록 실패 알림 |
 
 ## 12. 구현 순서
 
