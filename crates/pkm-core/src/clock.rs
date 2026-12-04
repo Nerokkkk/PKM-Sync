@@ -1,7 +1,7 @@
 //! 시계 추상화. 시간 의존 로직은 `Clock`을 주입받아 결정적으로 테스트한다.
 //! (작업 카드 1, SDD 6장)
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -15,13 +15,12 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> DateTime<Utc> {
-        todo!("구현: 개발자")
+        Utc::now()
     }
 }
 
 /// 테스트용 시계. 지정한 시각을 그대로 돌려주고, `set`/`advance`로만 바뀐다.
 pub struct FakeClock {
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     now: Mutex<DateTime<Utc>>,
 }
 
@@ -33,19 +32,25 @@ impl FakeClock {
     }
 
     /// 시각을 지정한다.
-    pub fn set(&self, _now: DateTime<Utc>) {
-        todo!("구현: 개발자")
+    pub fn set(&self, now: DateTime<Utc>) {
+        *self.lock() = now;
     }
 
     /// 시각을 `by`만큼 전진시킨다.
-    pub fn advance(&self, _by: Duration) {
-        todo!("구현: 개발자")
+    pub fn advance(&self, by: Duration) {
+        let mut now = self.lock();
+        *now += by;
+    }
+
+    /// 다른 스레드가 패닉해 락이 오염돼도 값은 유효하므로 그대로 쓴다.
+    fn lock(&self) -> MutexGuard<'_, DateTime<Utc>> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> DateTime<Utc> {
-        todo!("구현: 개발자")
+        *self.lock()
     }
 }
 
