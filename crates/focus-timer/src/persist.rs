@@ -81,15 +81,51 @@ impl Targets {
             return Ok(id);
         }
         let found: Option<i64> = tx.query_row(sql, [], |r| r.get(0)).optional()?.flatten();
-        let id = found.ok_or_else(|| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
-                Some(format!("효과의 대상 세션 없음: {missing}")),
-            )
-        })?;
+        let id = found.ok_or_else(|| target_error(&format!("효과의 대상 세션 없음: {missing}")))?;
         *slot = Some(id);
         Ok(id)
     }
+}
+
+fn target_error(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(message.to_string()),
+    )
+}
+
+/// 확인 효과(확정, 버림, 대기열)를 지정한 세션에만 한 트랜잭션으로 반영한다.
+/// 대상은 확인을 기다리는 세션(`confirming`, `auto_closed`)이어야 하고, 아니면 오류이며 아무것도 바꾸지 않는다.
+/// `now`는 전송 대기열 행의 생성 시각.
+pub fn apply_to_pending(
+    store: &mut Store,
+    session_id: i64,
+    effects: &[Effect],
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    let tx = store
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM sessions WHERE id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        Some("confirming" | "auto_closed") => {}
+        Some(other) => {
+            return Err(target_error(&format!(
+                "확인 대상이 아닌 세션 {session_id}: {other}"
+            )))
+        }
+        None => return Err(target_error(&format!("없는 세션 {session_id}"))),
+    }
+    for effect in effects {
+        apply_confirmation(&tx, session_id, effect, now)?;
+    }
+    tx.commit()
 }
 
 fn apply_effect(
@@ -219,7 +255,7 @@ fn insert_session(
     Ok(sid)
 }
 
-fn set_status(tx: &Transaction, sid: i64, status: &str) -> rusqlite::Result<()> {
+pub(crate) fn set_status(tx: &Transaction, sid: i64, status: &str) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE sessions SET status = ?1 WHERE id = ?2",
         params![status, sid],
@@ -229,7 +265,11 @@ fn set_status(tx: &Transaction, sid: i64, status: &str) -> rusqlite::Result<()> 
 
 /// 그 세션의 열린 `pauses` 행(`ended_at IS NULL`)을 마감 시각으로 닫는다. 끝 = max(마감 시각, 구간 시작).
 /// 행은 id로 찾고, 시작 시각 문자열의 일치나 형식에 기대지 않는다.
-fn close_open_pauses(tx: &Transaction, sid: i64, ended_at: DateTime<Utc>) -> rusqlite::Result<()> {
+pub(crate) fn close_open_pauses(
+    tx: &Transaction,
+    sid: i64,
+    ended_at: DateTime<Utc>,
+) -> rusqlite::Result<()> {
     let open: Vec<(i64, String)> = {
         let mut stmt = tx.prepare(
             "SELECT id, started_at FROM pauses WHERE session_id = ?1 AND ended_at IS NULL",
@@ -248,7 +288,7 @@ fn close_open_pauses(tx: &Transaction, sid: i64, ended_at: DateTime<Utc>) -> rus
 }
 
 /// 세션을 마감하고 진행 중 표시(`active_session`)에서 뺀다.
-fn end_session(
+pub(crate) fn end_session(
     tx: &Transaction,
     sid: i64,
     status: &str,
@@ -329,7 +369,7 @@ fn conversion_error(idx: usize, message: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(idx, Type::Text, source)
 }
 
-fn parse_time(idx: usize, text: &str) -> rusqlite::Result<DateTime<Utc>> {
+pub(crate) fn parse_time(idx: usize, text: &str) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|e| conversion_error(idx, &format!("시각 해석 실패: {e}")))
@@ -386,7 +426,7 @@ fn load_session(
     Ok((session, status, ended_at))
 }
 
-fn load_pauses(conn: &Connection, sid: i64) -> rusqlite::Result<Vec<Pause>> {
+pub(crate) fn load_pauses(conn: &Connection, sid: i64) -> rusqlite::Result<Vec<Pause>> {
     let mut stmt =
         conn.prepare("SELECT started_at, ended_at FROM pauses WHERE session_id = ?1 ORDER BY id")?;
     let rows = stmt.query_map([sid], |r| {
