@@ -3,25 +3,24 @@
 //! 토스트를 띄울 수 없으면(알림 꺼짐, 집중 모드, 바로가기 없음 등) 같은 내용을 egui 항상 위 창으로 보여 준다.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use tauri_winrt_notification::{Scenario, Toast, ToastDismissalReason};
 use windows::core::HSTRING;
 use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
 
 use crate::log::{display_path, log, log_event};
-use crate::shortcut;
-use crate::ui::UiHandle;
+use crate::shortcut::{self, ComGuard};
+use crate::toast_policy::{
+    next_step, retries_allowed, take_first_run, FailureKind, Step, RETRY_WAIT,
+};
+use crate::ui::{UiHandle, UiRemote};
 
 /// 앱 사용자 모델 ID. 시작 메뉴 바로가기에 같은 값을 넣는다.
 pub const AUMID: &str = "PKMSync.FocusTimer.TraySpike";
 const SHORTCUT_NAME: &str = "PKM Sync 포커스 타이머 (시험)";
 
-/// 이번 실행에서 바로가기를 처음 만들었는지. 그렇다면 첫 토스트 실패 때 잠깐 기다렸다가 다시 시도한다.
+/// 이번 실행에서 바로가기를 처음 만들었는지. 첫 알림 시도에서 내려 두고, 그때만 표시 실패를 다시 시도한다.
 static SHORTCUT_NEW: AtomicBool = AtomicBool::new(false);
-/// 바로가기를 처음 만든 실행에서 토스트 표시를 다시 시도하는 횟수와 간격.
-const FIRST_RUN_RETRIES: u32 = 2;
-const FIRST_RUN_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// 시작 메뉴 바로가기를 준비한다. 실패해도 프로그램은 계속 돈다(토스트가 안 뜰 수 있어 대체 창을 쓴다).
 pub fn prepare() {
@@ -42,47 +41,84 @@ pub fn prepare() {
     }
 }
 
-/// 알림을 띄운다. 토스트가 실패하면 대체 창을 쓴다.
+/// 알림을 띄운다. 메인 메시지 루프를 막지 않는다.
+/// 첫 시도는 호출한 스레드에서 한 번만 하고, 바로가기를 방금 만들어 다시 시도해야 하면 기다림은 백그라운드 스레드가 맡는다.
+/// 끝내 못 띄우면 대체 창을 UI 채널로 연다.
 pub fn show_reminder(ui: &UiHandle, title: &str, text: &str) {
-    match try_toast_with_retry(title, text) {
+    // 첫 시도에서 표시를 내려, 이후 알림은 재시도 없이 바로 판단한다.
+    let retries = retries_allowed(take_first_run(&SHORTCUT_NEW));
+    match try_toast(title, text) {
         Ok(()) => log_event(format!("토스트 표시: {title}")),
-        Err(reason) => {
-            log_event(format!("토스트 실패, 대체 창 사용: {title}"));
-            log(format!("토스트 실패 이유: {reason}"));
-            ui.show_fallback(title, text);
-        }
-    }
-}
-
-/// 바로가기를 이번 실행에서 처음 만들었다면, 표시 호출이 실패해도 잠깐 기다렸다가 다시 시도한다.
-/// 알림이 꺼져 있는 경우처럼 다시 해도 소용없는 실패는 바로 돌려준다.
-fn try_toast_with_retry(title: &str, text: &str) -> Result<(), String> {
-    let retries = if SHORTCUT_NEW.load(Ordering::SeqCst) {
-        FIRST_RUN_RETRIES
-    } else {
-        0
-    };
-    let mut attempt = 0;
-    loop {
-        match try_toast(title, text) {
-            Err(ToastError::Show(reason)) if attempt < retries => {
-                attempt += 1;
-                log(format!(
-                    "토스트 표시 실패, 바로가기를 방금 만들어서 {}초 뒤 다시 시도({attempt}/{retries}): {reason}",
-                    FIRST_RUN_RETRY_WAIT.as_secs()
-                ));
-                std::thread::sleep(FIRST_RUN_RETRY_WAIT);
+        Err(failure) => {
+            if next_step(failure.kind(), 0, retries) == Step::Retry {
+                spawn_retry(
+                    ui.remote(),
+                    title.to_string(),
+                    text.to_string(),
+                    failure,
+                    retries,
+                );
+            } else {
+                fall_back(&ui.remote(), title, text, &failure.reason);
             }
-            Err(ToastError::Show(reason) | ToastError::Disabled(reason)) => return Err(reason),
-            Ok(()) => return Ok(()),
         }
     }
 }
 
-/// 토스트를 못 띄운 이유의 갈래. 표시 호출 실패만 다시 시도할 가치가 있다.
-enum ToastError {
-    Disabled(String),
-    Show(String),
+/// 다시 시도할 때마다 기다리는 백그라운드 스레드를 시작한다.
+fn spawn_retry(ui: UiRemote, title: String, text: String, first: ToastError, retries: u32) {
+    let spawned = std::thread::Builder::new()
+        .name("toast-retry".into())
+        .spawn(move || retry_loop(&ui, &title, &text, first, retries));
+    if let Err(e) = spawned {
+        log(format!("토스트 재시도 스레드 시작 실패: {e}"));
+    }
+}
+
+fn retry_loop(ui: &UiRemote, title: &str, text: &str, first: ToastError, retries: u32) {
+    // 이 스레드에서 토스트(WinRT)를 부르려면 COM 초기화가 필요하다.
+    let _com = ComGuard::init_multithreaded();
+    let mut failure = first;
+    let mut done = 0;
+    while next_step(failure.kind(), done, retries) == Step::Retry {
+        done += 1;
+        log(format!(
+            "토스트 표시 실패, 바로가기를 방금 만들어서 {}초 뒤 다시 시도({done}/{retries}): {}",
+            RETRY_WAIT.as_secs(),
+            failure.reason
+        ));
+        std::thread::sleep(RETRY_WAIT);
+        match try_toast(title, text) {
+            Ok(()) => {
+                log_event(format!("토스트 표시(재시도 {done}번째): {title}"));
+                return;
+            }
+            Err(next) => failure = next,
+        }
+    }
+    fall_back(ui, title, text, &failure.reason);
+}
+
+fn fall_back(ui: &UiRemote, title: &str, text: &str, reason: &str) {
+    log_event(format!("토스트 실패, 대체 창 사용: {title}"));
+    log(format!("토스트 실패 이유: {reason}"));
+    ui.show_fallback(title, text);
+}
+
+/// 토스트를 못 띄운 이유. 표시 호출 실패만 다시 시도할 가치가 있다.
+struct ToastError {
+    disabled: bool,
+    reason: String,
+}
+
+impl ToastError {
+    fn kind(&self) -> FailureKind {
+        if self.disabled {
+            FailureKind::Disabled
+        } else {
+            FailureKind::Show
+        }
+    }
 }
 
 fn try_toast(title: &str, text: &str) -> Result<(), ToastError> {
@@ -92,10 +128,10 @@ fn try_toast(title: &str, text: &str) -> Result<(), ToastError> {
     {
         Ok(NotificationSetting::Enabled) => {}
         Ok(setting) => {
-            return Err(ToastError::Disabled(format!(
-                "알림이 꺼져 있음: {}",
-                setting_name(setting)
-            )))
+            return Err(ToastError {
+                disabled: true,
+                reason: format!("알림이 꺼져 있음: {}", setting_name(setting)),
+            });
         }
         // windows 오류는 HRESULT(0x...)를 함께 보여 준다.
         Err(e) => log(format!("알림 설정 확인 실패, 표시를 시도합니다: {e}")),
@@ -124,7 +160,10 @@ fn try_toast(title: &str, text: &str) -> Result<(), ToastError> {
             Ok(())
         })
         .show()
-        .map_err(|e| ToastError::Show(format!("토스트 표시 실패: {e} / {e:?}")))
+        .map_err(|e| ToastError {
+            disabled: false,
+            reason: format!("토스트 표시 실패: {e} / {e:?}"),
+        })
 }
 
 fn setting_name(setting: NotificationSetting) -> &'static str {

@@ -11,7 +11,7 @@ use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -47,12 +47,17 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 /// 성공한 `CoInitializeEx`마다 짝이 되는 `CoUninitialize`를 부른다.
-struct ComGuard(bool);
+pub struct ComGuard(bool);
 
 impl ComGuard {
     fn init() -> Self {
         // 이미 다른 방식으로 초기화돼 있으면(RPC_E_CHANGED_MODE) 실패이므로 해제하지 않고 그대로 쓴다.
         Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+
+    /// 백그라운드 스레드에서 WinRT(토스트)를 부르기 전에 쓴다.
+    pub fn init_multithreaded() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }
 }
 

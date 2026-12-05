@@ -19,14 +19,15 @@ use crate::ui_state::{Applied, UiCommand, UiState};
 /// UI 스레드가 끝나기를 기다리는 최대 시간. 넘으면 기다리지 않고 프로그램을 계속 끝낸다.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// UI 스레드에 요청을 보내는 쪽. 떨어뜨리면 UI 스레드를 끝내고 기다린다.
-pub struct UiHandle {
+/// UI 스레드에 요청을 보내기만 하는 복제 가능한 손잡이. 다른 스레드로 넘겨도 된다.
+/// UI 스레드가 이미 끝났다면 요청은 조용히 버려진다.
+#[derive(Clone)]
+pub struct UiRemote {
     tx: Sender<UiCommand>,
     ctx: Arc<Mutex<Option<egui::Context>>>,
-    thread: Option<JoinHandle<()>>,
 }
 
-impl UiHandle {
+impl UiRemote {
     fn send(&self, command: UiCommand) {
         let _ = self.tx.send(command);
         if let Ok(ctx) = self.ctx.lock() {
@@ -36,6 +37,31 @@ impl UiHandle {
         }
     }
 
+    /// 토스트를 못 띄웠을 때 같은 내용을 보여 주는 항상 위 창.
+    pub fn show_fallback(&self, title: &str, text: &str) {
+        self.send(UiCommand::Fallback {
+            title: title.to_string(),
+            text: text.to_string(),
+        });
+    }
+}
+
+/// UI 스레드에 요청을 보내는 쪽. 떨어뜨리면 UI 스레드를 끝내고 기다린다.
+pub struct UiHandle {
+    remote: UiRemote,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl UiHandle {
+    fn send(&self, command: UiCommand) {
+        self.remote.send(command);
+    }
+
+    /// 다른 스레드에서 쓸 보내기 전용 손잡이.
+    pub fn remote(&self) -> UiRemote {
+        self.remote.clone()
+    }
+
     /// 빈 선택 팝업을 연다. 이미 열려 있으면 앞으로 가져온다.
     pub fn open_picker(&self) {
         self.send(UiCommand::OpenPicker);
@@ -43,10 +69,7 @@ impl UiHandle {
 
     /// 토스트를 못 띄웠을 때 같은 내용을 보여 주는 항상 위 창.
     pub fn show_fallback(&self, title: &str, text: &str) {
-        self.send(UiCommand::Fallback {
-            title: title.to_string(),
-            text: text.to_string(),
-        });
+        self.remote.show_fallback(title, text);
     }
 }
 
@@ -75,8 +98,7 @@ pub fn spawn() -> UiHandle {
     let slot = ctx_slot.clone();
     let thread = std::thread::spawn(move || run(rx, slot));
     UiHandle {
-        tx,
-        ctx: ctx_slot,
+        remote: UiRemote { tx, ctx: ctx_slot },
         thread: Some(thread),
     }
 }
