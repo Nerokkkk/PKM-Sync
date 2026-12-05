@@ -138,6 +138,10 @@ pub fn process_due(
                 report.gave_up_sessions.push(row.session_id);
             }
             Step::Auth => {
+                // 보내기 직전에 올려 둔 attempts를 원래 값으로 되돌린다. 401은 시도로 세지 않는다.
+                if row.kind == "comment" && row.attempts == 0 {
+                    set_attempts(store, row.id, 0)?;
+                }
                 report.auth_required = true;
                 break;
             }
@@ -176,7 +180,15 @@ fn attempt(store: &Store, source: &dyn TaskSource, row: &Row) -> rusqlite::Resul
         Err(e) => return Ok(Step::Fail(format!("payload 해석 실패: {e}"))),
     };
     let result = match row.kind.as_str() {
-        "comment" => send_comment(source, row, &payload),
+        "comment" => {
+            // 처음 보내는 행은 보내기 전에 attempts=1을 커밋한다. 서버가 댓글을 만든 직후
+            // 프로세스가 죽어도 다음 실행이 이 행을 재시도로 보고 조회를 먼저 해 중복을 막는다.
+            // 이번 회차의 조회 생략과 실패 시 백오프는 원래 값(row.attempts) 기준이다.
+            if row.attempts == 0 {
+                set_attempts(store, row.id, 1)?;
+            }
+            send_comment(source, row, &payload)
+        }
         "close_task" => {
             // 댓글이 먼저 달려야 한다. 같은 세션의 comment 행이 남아 있으면 보내지 않는다.
             if comment_row_exists(store, row.session_id)? {
@@ -228,6 +240,16 @@ fn comment_row_exists(store: &Store, session_id: i64) -> rusqlite::Result<bool> 
         )
         .optional()?
         .is_some())
+}
+
+fn set_attempts(store: &Store, id: i64, attempts: i64) -> rusqlite::Result<()> {
+    store
+        .conn()
+        .execute(
+            "UPDATE outbox SET attempts = ?1 WHERE id = ?2",
+            params![attempts, id],
+        )
+        .map(drop)
 }
 
 fn delete_row(store: &Store, id: i64) -> rusqlite::Result<()> {
