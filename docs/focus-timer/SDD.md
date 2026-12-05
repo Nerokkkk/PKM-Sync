@@ -1,6 +1,6 @@
 # 포커스 타이머 소프트웨어 설계 문서 (SDD, Software Design Document)
 
-> 버전: 0.4 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-04 · 상태: 검토 대기
+> 버전: 0.5 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-05 · 상태: 검토 대기
 > 관련 문서: [PRD](./PRD.md) · [TRD](./TRD.md) · [사용자 여정](./USER-JOURNEY.md)
 
 ## 목차
@@ -28,7 +28,7 @@
 
 - **순수 로직**(상태 기계, 시간 계산, 정렬, 회고 일정)은 `focus-timer`·`pkm-core`에 두고, **윈도우 의존 코드**는 새 바이너리 크레이트 `pkm-tray`에만 둡니다. 그래서 핵심 로직은 리눅스 CI에서도 테스트됩니다.
 - 모든 입력(단축키, 잠금, 무입력, 종료)은 `TimerEvent`로 바뀌어 **하나의 명령 채널**로 상태 기계에 들어갑니다. 상태 기계는 시계를 주입받아 결정적으로 동작합니다.
-- 상태 전이마다 SQLite에 저장하고, Todoist 댓글은 **outbox** 테이블을 거쳐 전송합니다. 행마다 요청 ID가 있어 재시도해도 댓글이 중복되지 않습니다.
+- 상태 전이마다 SQLite에 저장하고, Todoist 댓글은 **outbox** 테이블을 거쳐 전송합니다. 행마다 요청 ID가 있고, 재시도 전 댓글 조회로 중복을 막습니다(Todoist는 요청 ID 헤더를 무시함).
 - 일시정지를 뺀 시간이 1분 미만인 세션은 상태 기계가 자동으로 버립니다(`Discard`). 확인 팝업 버튼은 [기록] [수정] [버리기]입니다.
 
 ## 2. 크레이트·모듈 구조
@@ -240,19 +240,30 @@ pub trait Clock: Send + Sync {
 pub trait TaskSource: Send + Sync {
     fn today(&self) -> Result<Vec<Task>>;
     fn overdue(&self) -> Result<Vec<Task>>;
-    /// request_id: 재시도 때 같은 값. 중복 방지 헤더 지원은 구현 시 확인
+    /// request_id: 재시도 때 같은 값. `X-Request-Id`로 보내지만 서버가 무시하므로 효과 없음
     fn add_comment(&self, task_id: &str, content: &str, request_id: &str) -> Result<()>;
-    /// 헤더 미지원 시 재시도 전 중복 확인용
+    /// 재시도 전 중복 확인용 (유일한 중복 방지 수단)
     fn comments(&self, task_id: &str) -> Result<Vec<Comment>>;
     fn close_task(&self, task_id: &str) -> Result<()>;
+}
+
+pub struct Due {
+    pub date: NaiveDate,             // 회차. 고정 시각이면 로컬 시간대 날짜
+    pub time: Option<DueTime>,       // 날짜만이면 None
+    pub is_recurring: bool,
+}
+
+pub enum DueTime {
+    Floating(NaiveDateTime),         // 오프셋 없는 시각: 사용자 로컬 시각
+    Fixed(DateTime<Utc>),            // Z·숫자 오프셋이 붙은 시각
 }
 
 pub struct Task {
     pub id: String,
     pub title: String,
-    pub project: String,
+    pub project_id: String,          // 프로젝트 이름 대신 id만
     pub priority: Priority,          // P1..P4
-    pub due: Option<Due>,            // date 또는 datetime, is_recurring 포함
+    pub due: Option<Due>,
     pub planned_minutes: Option<u32>,
 }
 
@@ -368,7 +379,7 @@ sequenceDiagram
     opt Confirm인 경우
         S->>DB: confirmed_minutes, outbox INSERT (comment, close_task 각자 request_id, 같은 트랜잭션)
         S->>N: 전송 요청
-        N->>TD: POST comments "실제 작업시간: 100분" (같은 request_id로 재시도)
+        N->>TD: POST comments "실제 작업시간: 100분" (재시도 전 댓글 조회로 중복 확인)
         N->>DB: comment 행 DELETE (실패 시 attempts+1, 백오프)
         opt 완료 체크, comment 성공 뒤에만
             N->>TD: POST tasks/{id}/close
@@ -377,7 +388,7 @@ sequenceDiagram
     end
 ```
 
-- 응답이 끊겨 재시도할 때는 헤더 지원 여부([TRD 5](./TRD.md#5-todoist-api-요구사항))에 따라 같은 `request_id`를 보내거나, 보내기 전에 해당 할 일의 댓글을 조회해 행 생성 시각 이후의 같은 내용 댓글이 있으면 성공으로 처리합니다.
+- 응답이 끊겨 재시도할 때는 보내기 전에 해당 할 일의 댓글을 조회해, 행 생성 시각 5분 전 이후의 같은 내용 댓글이 있으면 성공으로 처리합니다. 같은 `request_id`를 `X-Request-Id`로 보내지만 Todoist가 무시하므로 중복 방지 수단이 아닙니다([TRD 5](./TRD.md#5-todoist-api-요구사항)).
 - 같은 할 일을 다시 집중하면 새 세션이 되어 댓글이 하나 더 달립니다(합산은 회고).
 - 진행 중 다른 할 일을 고르면 `StopAndStart(task)`로 위 확인 흐름을 거친 뒤, 확인 결과(기록·수정·버리기)와 상관없이 보관해 둔 `task`로 새 세션을 시작합니다(`Start` 흐름 7-1은 선택 팝업 이후와 같음).
 
@@ -433,8 +444,8 @@ flowchart TB
     S2 --> D[구분선] --> L
 ```
 
-- 오늘 목록과 기한 지난 목록을 합칠 때 **`id`로 중복을 제거**하고 오늘 목록을 우선합니다. 같은 할 일이 두 필터에 모두 나오는지는 Todoist 동작을 구현 시 확인합니다.
-- 각 목록은 쪽(cursor) 단위로 올 수 있으므로 `TaskSource` 구현이 끝까지 받아 하나로 합친 뒤 정렬합니다.
+- 오늘 목록과 기한 지난 목록을 합칠 때 **`id`로 중복을 제거**하고 오늘 목록을 우선합니다. 같은 할 일이 두 필터에 모두 나올 수 있기 때문입니다.
+- 각 목록은 `results`·`next_cursor` 쪽 단위로 오므로 `TaskSource` 구현이 끝까지 받아 하나로 합친 뒤 정렬합니다.
 
 정렬 키 (사용자 확인 2026-12-02):
 
@@ -505,7 +516,7 @@ title_format = "TBD"
 | 토스트 실패 | 자체 최상위 창으로 대체 |
 | 회고 경로 없음/쓰기 불가 | 알림, 다음 점검 때 재시도 |
 | 회고 파일 이름 충돌 | 덮어쓰지 않고 ` (2)`, ` (3)`… 중 첫 빈 이름으로 저장 |
-| 댓글 전송 응답 유실(시간 초과) | 같은 `request_id`로 재시도하거나 재시도 전 댓글 조회로 중복 확인 |
+| 댓글 전송 응답 유실(시간 초과) | 재시도 전 댓글 조회로 중복 확인 (`request_id` 헤더는 서버가 무시) |
 
 ## 11. 테스트 설계
 
@@ -526,7 +537,7 @@ title_format = "TBD"
 | `picker_sort_and_divider` | 중요도→시각→가나다 정렬, 시각 동률·없음 처리, 구분선 위치 |
 | `comment_format` | 정확히 `실제 작업시간: N분` |
 | `outbox_retry_backoff` | 실패 시 재시도 간격 증가, 성공 시 삭제 |
-| `outbox_no_duplicate_comment` | 서버는 성공했지만 응답이 유실된 뒤 재시도해도 댓글 1개 (같은 `request_id` 또는 조회 확인) |
+| `outbox_no_duplicate_comment` | 서버는 성공했지만 응답이 유실된 뒤 재시도해도 댓글 1개 (재시도 전 댓글 조회 확인) |
 | `outbox_close_after_comment` | `close_task`는 같은 세션의 `comment` 성공 뒤에만 전송 |
 | `shutdown_while_paused_closes_pause` | 일시정지 중 종료 시 종료 시각 = 일시정지 시작 시각, 열린 구간이 닫혀 시간이 부풀거나 음수가 되지 않음 |
 | `discard_writes_no_comment` | [버리기]·1분 미만 자동 버림 시 outbox에 아무것도 추가되지 않고 `discarded`로 남음 |
