@@ -83,9 +83,9 @@ impl Default for Config {
         Self {
             general: General { autostart: true },
             hotkeys: Hotkeys {
-                start: "Ctrl+Alt+F".into(),
-                pause_resume: "Ctrl+Alt+P".into(),
-                stop: "Ctrl+Alt+S".into(),
+                start: "Ctrl+Alt+`".into(),
+                pause_resume: "Ctrl+Alt+1".into(),
+                stop: "Ctrl+Alt+2".into(),
             },
             timer: Timer {
                 idle_pause_minutes: 10,

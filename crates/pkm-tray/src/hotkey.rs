@@ -20,6 +20,8 @@ pub enum Key {
     Digit(u8),
     /// F1~F24.
     Function(u8),
+    /// 백틱(`) 키. 미국 자판에서 숫자 1 왼쪽, 윈도우 가상 키 VK_OEM_3.
+    Backtick,
 }
 
 /// 해석된 단축키.
@@ -87,7 +89,7 @@ pub fn parse_hotkey(text: &str) -> Result<Hotkey, HotkeyParseError> {
     Ok(Hotkey { modifiers, key })
 }
 
-/// 주 키 한 조각: 글자 한 자, 숫자 한 자, F1~F24.
+/// 주 키 한 조각: 글자 한 자, 숫자 한 자, 백틱, F1~F24.
 fn parse_key(part: &str) -> Result<Key, HotkeyParseError> {
     let unknown = || HotkeyParseError::UnknownKey(part.to_string());
     let mut chars = part.chars();
@@ -98,6 +100,7 @@ fn parse_key(part: &str) -> Result<Key, HotkeyParseError> {
         return match first {
             'a'..='z' | 'A'..='Z' => Ok(Key::Letter(first.to_ascii_uppercase())),
             '0'..='9' => Ok(Key::Digit(first as u8 - b'0')),
+            '`' => Ok(Key::Backtick),
             _ => Err(unknown()),
         };
     }

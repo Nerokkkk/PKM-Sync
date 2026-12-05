@@ -4,7 +4,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    MOD_SHIFT, MOD_WIN, VK_OEM_3,
 };
 
 use crate::hotkey::{parse_hotkey, registration_failed_message, Hotkey, HotkeyAction, Key};
@@ -45,12 +45,13 @@ fn modifiers(hotkey: &Hotkey) -> HOT_KEY_MODIFIERS {
     flags
 }
 
-/// 가상 키 코드: 글자는 ASCII 대문자, 숫자는 '0'~'9', F1은 0x70.
+/// 가상 키 코드: 글자는 ASCII 대문자, 숫자는 '0'~'9', 백틱은 VK_OEM_3(0xC0), F1은 0x70.
 fn virtual_key(key: Key) -> u32 {
     match key {
         Key::Letter(c) => c as u32,
         Key::Digit(d) => 0x30 + u32::from(d),
         Key::Function(n) => 0x70 + u32::from(n) - 1,
+        Key::Backtick => u32::from(VK_OEM_3.0),
     }
 }
 
