@@ -26,6 +26,15 @@ fn task_json(id: &str, extra: &str) -> String {
     )
 }
 
+/// 아무도 듣지 않는 주소. OS가 준 빈 포트에 잠깐 묶었다가 바로 닫는다.
+/// (mockito 서버는 내려도 풀에서 재사용되어 포트가 열려 있으므로 쓰지 않는다.)
+fn closed_port_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
 fn page(tasks: &[String], next_cursor: &str) -> String {
     format!(
         r#"{{"results":[{}],"next_cursor":{next_cursor}}}"#,
@@ -352,11 +361,7 @@ fn status_429_and_5xx_are_retryable() {
 
 #[test]
 fn connection_failure_is_retryable() {
-    // 아무도 듣지 않는 주소 (가짜 서버를 띄웠다가 내려 포트를 비운다).
-    let url = {
-        let server = Server::new();
-        server.url()
-    };
+    let url = closed_port_url();
     let err = TodoistClient::with_base_url(TOKEN, url)
         .today()
         .unwrap_err();
@@ -395,10 +400,7 @@ fn token_not_in_error_messages() {
         error_for_status(500),
         error_for_status(400),
     ];
-    let url = {
-        let server = Server::new();
-        server.url()
-    };
+    let url = closed_port_url();
     errors.push(
         TodoistClient::with_base_url(TOKEN, url)
             .today()
