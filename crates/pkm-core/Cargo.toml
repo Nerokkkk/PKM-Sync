@@ -9,5 +9,6 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
+mockito = "1.7.2"
 tempfile = "3.27.0"
 
