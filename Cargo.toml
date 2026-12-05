@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pkm-core", "crates/pkm-sync", "crates/focus-timer"]
+members = ["crates/pkm-core", "crates/pkm-sync", "crates/focus-timer", "crates/pkm-tray"]
 
 [workspace.package]
 version = "0.1.0"

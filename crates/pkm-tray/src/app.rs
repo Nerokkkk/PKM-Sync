@@ -1,0 +1,138 @@
+//! 시험 구현의 실행 흐름: 단일 실행 확인 → 숨김 창 → 단축키 → 트레이 → UI 스레드 → 메시지 루프. (작업 카드 11)
+//! 타이머·DB·Todoist는 연결하지 않는다. 이벤트는 로그에만 남긴다.
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::channel;
+
+use pkm_core::config;
+use windows::core::BOOL;
+use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
+
+use crate::hotkey::HotkeyAction;
+use crate::hotkeys::register_all;
+use crate::log::{config_file, display_path, log, log_event, log_file, open_log_file};
+use crate::notify;
+use crate::single_instance::acquire_single_instance;
+use crate::tray::{self, TrayCommand};
+use crate::ui;
+use crate::watcher;
+use crate::win_events::{self, AppEvent};
+
+/// 이름 있는 뮤텍스. `Local\`은 같은 로그인 세션 안에서만 하나라는 뜻이다.
+const MUTEX_NAME: &str = "Local\\PKM-Sync-Tray";
+
+/// Ctrl+C 처리기가 창을 닫으려고 쓰는 숨김 창 핸들.
+static HIDDEN_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// 프로그램을 실행한다. 돌려주는 값은 프로세스 종료 코드.
+pub fn run() -> i32 {
+    let Some(_instance) = acquire_single_instance(MUTEX_NAME) else {
+        log("이미 실행 중입니다. 두 번째 프로그램을 끝냅니다.");
+        return 0;
+    };
+    log("PKM Sync 트레이 시작");
+    if let Some(path) = log_file() {
+        log(format!("로그 파일: {}", display_path(&path)));
+    }
+    match run_loop() {
+        Ok(()) => {
+            log("정상 종료");
+            0
+        }
+        Err(e) => {
+            log(format!("오류로 종료: {e}"));
+            1
+        }
+    }
+}
+
+fn run_loop() -> Result<(), String> {
+    let (tx, rx) = channel();
+    let hwnd =
+        win_events::create_hidden_window(tx).map_err(|e| format!("숨김 창 만들기 실패: {e}"))?;
+    HIDDEN_WINDOW.store(win_events::to_raw(hwnd), Ordering::SeqCst);
+    install_ctrl_c_handler();
+
+    let ui = ui::spawn();
+    notify::prepare();
+    let mut tray = tray::create()?;
+    let _screensaver = watcher::start();
+
+    let cfg = match config_file() {
+        Some(path) => config::load(&path).unwrap_or_else(|e| {
+            log(format!("설정 읽기 실패, 기본값을 씁니다: {e}"));
+            config::Config::default()
+        }),
+        None => config::Config::default(),
+    };
+    let (_hotkeys, failures) = register_all(
+        hwnd,
+        &cfg.hotkeys.start,
+        &cfg.hotkeys.pause_resume,
+        &cfg.hotkeys.stop,
+    );
+    for message in &failures {
+        notify::show_reminder(&ui, "단축키 등록 실패", message);
+    }
+
+    let mut msg = MSG::default();
+    loop {
+        let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if got.0 <= 0 {
+            break; // WM_QUIT(0) 또는 오류(-1)
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        for event in rx.try_iter() {
+            match event {
+                AppEvent::Hotkey(action) => on_hotkey(&ui, action),
+            }
+        }
+        tray.refresh_tooltip();
+        for command in tray.poll() {
+            match command {
+                TrayCommand::OpenLog => match open_log_file() {
+                    Ok(()) => log_event("트레이 메뉴: 로그 열기"),
+                    Err(e) => log(e),
+                },
+                TrayCommand::OpenPicker => ui.open_picker(),
+                TrayCommand::ToastTest => notify::show_reminder(
+                    &ui,
+                    "집중이 일시정지됐습니다",
+                    "지속 알림 시험입니다. 닫거나 버튼을 누를 때까지 남습니다.",
+                ),
+                TrayCommand::Quit => {
+                    log_event("트레이 메뉴: 끝내기");
+                    win_events::close(hwnd);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn on_hotkey(ui: &ui::UiHandle, action: HotkeyAction) {
+    log_event(format!("단축키: {}", action.label()));
+    if action == HotkeyAction::Start {
+        ui.open_picker();
+    }
+}
+
+/// Ctrl+C·Ctrl+Break를 받으면 트레이 [끝내기]와 같이 숨김 창을 닫는다.
+fn install_ctrl_c_handler() {
+    unsafe extern "system" fn handler(event: u32) -> BOOL {
+        if event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT {
+            win_events::request_close(HIDDEN_WINDOW.load(Ordering::SeqCst));
+            return BOOL(1);
+        }
+        BOOL(0)
+    }
+    if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(handler), true) } {
+        log(format!("Ctrl+C 처리기 등록 실패: {e}"));
+    }
+}

@@ -32,9 +32,10 @@ fn invalid_field(err: ConfigError) -> String {
 fn default_matches_sdd() {
     let c = Config::default();
     assert!(c.general.autostart);
-    assert_eq!(c.hotkeys.start, "Ctrl+Alt+F");
-    assert_eq!(c.hotkeys.pause_resume, "Ctrl+Alt+P");
-    assert_eq!(c.hotkeys.stop, "Ctrl+Alt+S");
+    // 기본 단축키 (Master 결정, 작업 카드 11): Ctrl+Alt+P가 다른 프로그램과 충돌해 바꿈
+    assert_eq!(c.hotkeys.start, "Ctrl+Alt+`");
+    assert_eq!(c.hotkeys.pause_resume, "Ctrl+Alt+1");
+    assert_eq!(c.hotkeys.stop, "Ctrl+Alt+2");
     assert_eq!(c.timer.idle_pause_minutes, 10);
     assert_eq!(c.timer.heartbeat_seconds, 30);
     assert!(!c.timer.pomodoro_enabled);
