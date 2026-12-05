@@ -61,28 +61,75 @@ pub fn enqueue(
     minutes: u32,
     complete: bool,
 ) -> rusqlite::Result<()> {
-    let now = time_text(clock.now());
-    let comment = payload_json(task_id, &format!("실제 작업시간: {minutes}분"));
+    let now = clock.now();
     let tx = store.conn_mut().transaction()?;
-    let insert = |kind: &str, payload: &str| {
-        tx.execute(
-            "INSERT INTO outbox (session_id, kind, request_id, payload, created_at,
-                 attempts, next_try_at, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5, NULL)",
-            params![
-                session_id,
-                kind,
-                uuid::Uuid::new_v4().to_string(),
-                payload,
-                now
-            ],
-        )
-    };
-    insert("comment", &comment)?;
+    insert_comment(
+        &tx,
+        now,
+        session_id,
+        task_id,
+        &format!("실제 작업시간: {minutes}분"),
+    )?;
     if complete {
-        insert("close_task", &payload_json(task_id, ""))?;
+        insert_close_task(&tx, now, session_id, task_id)?;
     }
     tx.commit()
+}
+
+/// `comment` 행을 넣는다. 호출자의 트랜잭션 안에서 쓸 수 있다 (세션 기록 저장 등).
+/// `created_at`과 `next_try_at`은 `now`, `request_id`는 새 UUID.
+pub fn insert_comment(
+    conn: &rusqlite::Connection,
+    now: DateTime<Utc>,
+    session_id: i64,
+    task_id: &str,
+    content: &str,
+) -> rusqlite::Result<()> {
+    insert_row(
+        conn,
+        now,
+        session_id,
+        "comment",
+        &payload_json(task_id, content),
+    )
+}
+
+/// `close_task` 행을 넣는다. `comment`보다 나중에 넣어야 한다 (전송은 id 순).
+pub fn insert_close_task(
+    conn: &rusqlite::Connection,
+    now: DateTime<Utc>,
+    session_id: i64,
+    task_id: &str,
+) -> rusqlite::Result<()> {
+    insert_row(
+        conn,
+        now,
+        session_id,
+        "close_task",
+        &payload_json(task_id, ""),
+    )
+}
+
+fn insert_row(
+    conn: &rusqlite::Connection,
+    now: DateTime<Utc>,
+    session_id: i64,
+    kind: &str,
+    payload: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO outbox (session_id, kind, request_id, payload, created_at,
+             attempts, next_try_at, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5, NULL)",
+        params![
+            session_id,
+            kind,
+            uuid::Uuid::new_v4().to_string(),
+            payload,
+            time_text(now)
+        ],
+    )
+    .map(drop)
 }
 
 /// 남은 행 수 (트레이 "미전송 N건").
