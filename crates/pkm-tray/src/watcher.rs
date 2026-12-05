@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETSCREENSAVERRUNNING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
-use crate::log::log;
+use crate::log::log_event;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STOP_CHECK: Duration = Duration::from_millis(100);
@@ -54,7 +54,7 @@ pub fn start() -> ScreenSaverWatcher {
         while !flag.load(Ordering::SeqCst) {
             if let Some(now) = screensaver_running() {
                 if now != previous {
-                    log(if now {
+                    log_event(if now {
                         "화면 보호기 시작"
                     } else {
                         "화면 보호기 끝"

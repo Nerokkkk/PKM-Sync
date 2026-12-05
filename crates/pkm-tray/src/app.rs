@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hotkey::HotkeyAction;
 use crate::hotkeys::register_all;
-use crate::log::{config_file, display_path, log, log_file};
+use crate::log::{config_file, display_path, log, log_event, log_file, open_log_file};
 use crate::notify;
 use crate::single_instance::acquire_single_instance;
 use crate::tray::{self, TrayCommand};
@@ -58,7 +58,7 @@ fn run_loop() -> Result<(), String> {
 
     let ui = ui::spawn();
     notify::prepare();
-    let tray = tray::create()?;
+    let mut tray = tray::create()?;
     let _screensaver = watcher::start();
 
     let cfg = match config_file() {
@@ -93,8 +93,13 @@ fn run_loop() -> Result<(), String> {
                 AppEvent::Hotkey(action) => on_hotkey(&ui, action),
             }
         }
+        tray.refresh_tooltip();
         for command in tray.poll() {
             match command {
+                TrayCommand::OpenLog => match open_log_file() {
+                    Ok(()) => log_event("트레이 메뉴: 로그 열기"),
+                    Err(e) => log(e),
+                },
                 TrayCommand::OpenPicker => ui.open_picker(),
                 TrayCommand::ToastTest => notify::show_reminder(
                     &ui,
@@ -102,7 +107,7 @@ fn run_loop() -> Result<(), String> {
                     "지속 알림 시험입니다. 닫거나 버튼을 누를 때까지 남습니다.",
                 ),
                 TrayCommand::Quit => {
-                    log("트레이 메뉴: 끝내기");
+                    log_event("트레이 메뉴: 끝내기");
                     win_events::close(hwnd);
                 }
             }
@@ -112,7 +117,7 @@ fn run_loop() -> Result<(), String> {
 }
 
 fn on_hotkey(ui: &ui::UiHandle, action: HotkeyAction) {
-    log(format!("단축키: {}", action.label()));
+    log_event(format!("단축키: {}", action.label()));
     if action == HotkeyAction::Start {
         ui.open_picker();
     }

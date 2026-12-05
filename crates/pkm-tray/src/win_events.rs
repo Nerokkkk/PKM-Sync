@@ -3,6 +3,7 @@
 //! 종료 확정은 `WM_ENDSESSION`의 `wParam`이 TRUE일 때만이다. 취소(FALSE)된 종료는 마감 신호로 보지 않는다.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 
 use windows::core::{w, PCWSTR};
@@ -21,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hotkey::HotkeyAction;
 use crate::hotkeys::action_from_id;
-use crate::log::log;
+use crate::log::{log, log_event};
 
 /// 다른 스레드가 메시지 루프를 깨우려고 보내는 메시지.
 pub const WM_WAKE: u32 = WM_APP + 1;
@@ -32,6 +33,9 @@ pub enum AppEvent {
     Hotkey(HotkeyAction),
 }
 
+/// 숨김 창 핸들. 다른 스레드가 메시지 루프를 깨우는 데 쓴다. 창이 없으면 0.
+static HIDDEN_RAW: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
     /// 창 프로시저가 쓰는 이벤트 보내는 쪽. 창을 만든 스레드(메인 스레드)에서만 쓴다.
     static SENDER: RefCell<Option<Sender<AppEvent>>> = const { RefCell::new(None) };
@@ -40,6 +44,7 @@ thread_local! {
 /// 숨김 창을 만든다. 보여 주지 않는다.
 pub fn create_hidden_window(events: Sender<AppEvent>) -> windows::core::Result<HWND> {
     SENDER.with(|s| *s.borrow_mut() = Some(events));
+    HIDDEN_RAW.store(0, Ordering::SeqCst);
     let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
     let class = w!("PKMSyncTrayHiddenWindow");
     let attrs = WNDCLASSW {
@@ -50,7 +55,7 @@ pub fn create_hidden_window(events: Sender<AppEvent>) -> windows::core::Result<H
     };
     // 이미 등록돼 있어도(0 반환) 창 생성은 같은 클래스 이름으로 성공한다.
     unsafe { RegisterClassW(&attrs) };
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class,
@@ -65,6 +70,16 @@ pub fn create_hidden_window(events: Sender<AppEvent>) -> windows::core::Result<H
             Some(instance.into()),
             None,
         )
+    }?;
+    HIDDEN_RAW.store(to_raw(hwnd), Ordering::SeqCst);
+    Ok(hwnd)
+}
+
+/// 어느 스레드에서든 메시지 루프를 깨운다. 창이 없으면 아무 일도 하지 않는다.
+pub fn wake() {
+    let raw = HIDDEN_RAW.load(Ordering::SeqCst);
+    if raw != 0 {
+        let _ = unsafe { PostMessageW(Some(from_raw(raw)), WM_WAKE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -116,31 +131,31 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_WTSSESSION_CHANGE => {
             match wparam.0 as u32 {
-                WTS_SESSION_LOCK => log("세션: 잠금(WTS_SESSION_LOCK)"),
-                WTS_SESSION_UNLOCK => log("세션: 해제(WTS_SESSION_UNLOCK)"),
+                WTS_SESSION_LOCK => log_event("세션: 잠금(WTS_SESSION_LOCK)"),
+                WTS_SESSION_UNLOCK => log_event("세션: 해제(WTS_SESSION_UNLOCK)"),
                 other => log(format!("세션 변경: {other}")),
             }
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
             match wparam.0 as u32 {
-                PBT_APMSUSPEND => log("전원: 절전 진입(PBT_APMSUSPEND)"),
-                PBT_APMRESUMEAUTOMATIC => log("전원: 복귀(PBT_APMRESUMEAUTOMATIC)"),
-                PBT_APMRESUMESUSPEND => log("전원: 복귀(PBT_APMRESUMESUSPEND)"),
+                PBT_APMSUSPEND => log_event("전원: 절전 진입(PBT_APMSUSPEND)"),
+                PBT_APMRESUMEAUTOMATIC => log_event("전원: 복귀(PBT_APMRESUMEAUTOMATIC)"),
+                PBT_APMRESUMESUSPEND => log_event("전원: 복귀(PBT_APMRESUMESUSPEND)"),
                 other => log(format!("전원 변경: {other}")),
             }
             LRESULT(1) // TRUE
         }
         WM_QUERYENDSESSION => {
             // 마감하지 않고 종료를 허용만 한다. 다른 프로그램이 종료를 취소할 수 있다.
-            log("윈도우 종료 질문(WM_QUERYENDSESSION): 허용");
+            log_event("윈도우 종료 질문(WM_QUERYENDSESSION): 허용");
             LRESULT(1)
         }
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                log("윈도우 종료 확정(WM_ENDSESSION, 확정=true)");
+                log_event("윈도우 종료 확정(WM_ENDSESSION, 확정=true)");
             } else {
-                log("윈도우 종료 취소됨(WM_ENDSESSION, 확정=false): 마감하지 않음");
+                log_event("윈도우 종료 취소됨(WM_ENDSESSION, 확정=false): 마감하지 않음");
             }
             LRESULT(0)
         }
@@ -149,6 +164,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            HIDDEN_RAW.store(0, Ordering::SeqCst);
             let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
             unsafe { PostQuitMessage(0) };
             LRESULT(0)

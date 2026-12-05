@@ -64,10 +64,12 @@ impl Drop for ComGuard {
     }
 }
 
-/// 시작 메뉴에 `aumid`가 든 바로가기를 만든다. 만든 경로를 돌려준다. 호출 스레드에서 COM을 쓴다.
-pub fn ensure(aumid: &str, name: &str) -> Result<PathBuf, String> {
+/// 시작 메뉴에 `aumid`가 든 바로가기를 만든다. (경로, 이번에 처음 만들었는지)를 돌려준다. 호출 스레드에서 COM을 쓴다.
+/// 처음 만든 직후에는 윈도우가 이 앱을 알아보기까지 시간이 걸려 첫 토스트가 실패할 수 있다.
+pub fn ensure(aumid: &str, name: &str) -> Result<(PathBuf, bool), String> {
     validate_name(name)?;
     let path = shortcut_path(name).ok_or("APPDATA가 없음")?;
+    let newly_created = !path.exists();
     let exe = std::env::current_exe().map_err(|e| format!("실행 파일 경로 읽기 실패: {e}"))?;
     let fail = |what: &str| {
         let what = what.to_string();
@@ -90,5 +92,5 @@ pub fn ensure(aumid: &str, name: &str) -> Result<PathBuf, String> {
         file.Save(&HSTRING::from(path.as_os_str()), true)
             .map_err(fail("바로가기 저장 실패"))?;
     }
-    Ok(path)
+    Ok((path, newly_created))
 }

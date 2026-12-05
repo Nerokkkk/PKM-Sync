@@ -4,6 +4,8 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use chrono::Local;
 
@@ -54,6 +56,46 @@ pub fn display_path(path: &Path) -> String {
         .collect();
     let roots: Vec<(&str, &Path)> = owned.iter().map(|(l, p)| (*l, p.as_path())).collect();
     redact_path(path, &roots)
+}
+
+/// 트레이 툴팁에 보일 마지막 이벤트 (문구, 시각). 시험 구현 한정.
+static LAST_EVENT: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// 이벤트가 생길 때마다 늘어난다. 메인 루프가 툴팁을 다시 만들어야 하는지 알아보는 데 쓴다.
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 이벤트(단축키, 잠금, 절전, 화면 보호기, 종료 등)를 로그에 남기고 툴팁용 "마지막 이벤트"로 기록한다.
+/// 다른 스레드에서 불러도 메인 루프를 깨워 툴팁이 바로 갱신되게 한다. 문구에 경로나 토큰을 넣지 않는다.
+pub fn log_event(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    log(message);
+    let time = Local::now().format("%H:%M:%S").to_string();
+    if let Ok(mut last) = LAST_EVENT.lock() {
+        *last = Some((message.to_string(), time));
+    }
+    EVENT_SEQ.fetch_add(1, Ordering::SeqCst);
+    crate::win_events::wake();
+}
+
+/// 지금까지의 이벤트 번호와 마지막 이벤트 (문구, 시각).
+pub fn last_event() -> (u64, Option<(String, String)>) {
+    let seq = EVENT_SEQ.load(Ordering::SeqCst);
+    let last = LAST_EVENT.lock().ok().and_then(|last| last.clone());
+    (seq, last)
+}
+
+/// 로그 파일을 메모장으로 연다. 파일이 아직 없으면 빈 파일을 만들어 연다.
+/// 기본 앱 연결(ShellExecute)은 연결된 앱이 패키지 앱이면 성공으로 돌아오고도 창이 안 뜨는 경우가 있어 쓰지 않는다.
+pub fn open_log_file() -> Result<(), String> {
+    let path = log_file().ok_or("LOCALAPPDATA가 없음")?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = OpenOptions::new().create(true).append(true).open(&path);
+    std::process::Command::new("notepad.exe")
+        .arg(&path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("로그 파일 열기 실패: {e}"))
 }
 
 /// 한 줄을 남긴다.

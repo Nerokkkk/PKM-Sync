@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
-use crate::log::log;
+use crate::log::{log, log_event};
 use crate::ui_state::{Applied, UiCommand, UiState};
 
 /// UI 스레드가 끝나기를 기다리는 최대 시간. 넘으면 기다리지 않고 프로그램을 계속 끝낸다.
@@ -133,7 +133,7 @@ impl UiApp {
     fn handle_commands(&mut self, ctx: &egui::Context) {
         for applied in self.state.apply_pending(&self.rx) {
             match applied {
-                Applied::PickerOpened | Applied::PickerFocused => log("선택 팝업 열기"),
+                Applied::PickerOpened | Applied::PickerFocused => log_event("선택 팝업 열기"),
                 Applied::FallbackOpened(title) => log(format!("대체 창 열기: {title}")),
                 Applied::QuitRequested => {}
             }

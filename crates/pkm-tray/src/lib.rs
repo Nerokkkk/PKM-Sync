@@ -2,6 +2,7 @@
 //! 윈도우와 무관한 순수 로직은 여기(lib)에, 윈도우 전용 코드는 `cfg(windows)` 모듈에만 둔다.
 
 pub mod hotkey;
+pub mod tooltip;
 pub mod ui_state;
 
 #[cfg(windows)]
