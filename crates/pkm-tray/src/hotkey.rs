@@ -286,4 +286,72 @@ mod tests {
             assert!(msg.contains(label), "동작 이름 없음: {msg}");
         }
     }
+
+    // ---- 기본 단축키 변경 (Master 결정): 시작 Ctrl+Alt+`, 일시정지/재개 Ctrl+Alt+1, 종료 Ctrl+Alt+2 ----
+
+    #[test]
+    fn backtick_key_is_accepted_with_modifiers() {
+        let hk = parse_hotkey("Ctrl+Alt+`").expect("백틱 단축키를 받아들여야 함");
+        assert_eq!(hk.modifiers, mods(true, true, false, false));
+        // 백틱은 글자·숫자·기능 키가 아닌 별도 키다.
+        assert!(
+            !matches!(hk.key, Key::Letter(_) | Key::Digit(_) | Key::Function(_)),
+            "백틱이 다른 키로 해석됨: {:?}",
+            hk.key
+        );
+        assert_ne!(Some(hk), parse_hotkey("Ctrl+Alt+1").ok());
+    }
+
+    #[test]
+    fn backtick_ignores_case_and_spaces() {
+        let expected = parse_hotkey("Ctrl+Alt+`").unwrap();
+        for text in [
+            " ctrl + alt + ` ",
+            "CTRL+ALT+`",
+            "alt+ctrl+`",
+            "Ctrl +Alt+ `",
+        ] {
+            assert_eq!(parse_hotkey(text).unwrap(), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn backtick_alone_is_error() {
+        assert_eq!(parse_hotkey("`"), Err(HotkeyParseError::NoModifier));
+        assert_eq!(parse_hotkey("  `  "), Err(HotkeyParseError::NoModifier));
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+`+1"),
+            Err(HotkeyParseError::Malformed)
+        );
+    }
+
+    #[test]
+    fn new_default_digit_hotkeys_parse() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+1").unwrap(),
+            Hotkey {
+                modifiers: mods(true, true, false, false),
+                key: Key::Digit(1)
+            }
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+2").unwrap(),
+            Hotkey {
+                modifiers: mods(true, true, false, false),
+                key: Key::Digit(2)
+            }
+        );
+    }
+
+    #[test]
+    fn config_default_hotkeys_all_parse_and_differ() {
+        let d = pkm_core::config::Config::default().hotkeys;
+        let parsed: Vec<Hotkey> = [&d.start, &d.pause_resume, &d.stop]
+            .into_iter()
+            .map(|t| parse_hotkey(t).unwrap_or_else(|e| panic!("{t}: {e:?}")))
+            .collect();
+        assert_ne!(parsed[0], parsed[1]);
+        assert_ne!(parsed[0], parsed[2]);
+        assert_ne!(parsed[1], parsed[2]);
+    }
 }
