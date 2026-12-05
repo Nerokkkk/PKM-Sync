@@ -4,7 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use pkm_core::store::Store;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use crate::duration_calc::{
     active_seconds, close_session, is_auto_discard, to_minutes, CloseReason,
@@ -58,7 +58,8 @@ pub enum StartGate {
 
 /// 시작 점검. 한 트랜잭션이고, 실패하면 DB는 그대로다. 여러 번 돌려도 결과가 같다.
 /// 1) 끝나지 않은 세션(`running`, `paused`)을 마지막 하트비트(일시정지 중이면 열린 구간의 시작)로 `auto_closed` 마감한다.
-/// 2) 확인을 기다리는 세션 중 실제 시간이 60초 미만인 것은 `discarded`로 바꾼다.
+/// 2) 확인을 기다리는 세션의 실제 시간을 `computed_seconds`에 기록한다(원래 계산값 보존, 확정 때 분을 고쳐도 그대로).
+/// 3) 그중 60초 미만인 것은 `discarded`로 바꾼다. 계산값은 버리는 세션에도 남긴다.
 ///
 /// 실제 시간은 저장된 `computed_seconds`가 아니라 `ended_at`과 `pauses`로 다시 계산한다.
 pub fn recover_on_startup(store: &mut Store) -> rusqlite::Result<StartupReport> {
@@ -66,7 +67,14 @@ pub fn recover_on_startup(store: &mut Store) -> rusqlite::Result<StartupReport> 
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     close_unfinished(&tx)?;
-    let (short, pending): (Vec<_>, Vec<_>) = load_unresolved(&tx)?
+    let unresolved = load_unresolved(&tx)?;
+    for s in &unresolved {
+        tx.execute(
+            "UPDATE sessions SET computed_seconds = ?1 WHERE id = ?2",
+            params![s.active_seconds, s.session_id],
+        )?;
+    }
+    let (short, pending): (Vec<_>, Vec<_>) = unresolved
         .into_iter()
         .partition(|s| is_auto_discard(s.active_seconds));
     let mut discarded = Vec::with_capacity(short.len());
@@ -149,7 +157,13 @@ fn close_unfinished(tx: &Transaction) -> rusqlite::Result<()> {
         let pauses = load_pauses(tx, sid)?;
         let closed = close_session(start, &pauses, CloseReason::Recovery { last_heartbeat });
         close_open_pauses(tx, sid, closed.end)?;
-        end_session(tx, sid, "auto_closed", closed.end, None)?;
+        end_session(
+            tx,
+            sid,
+            "auto_closed",
+            closed.end,
+            Some(closed.active_seconds),
+        )?;
     }
     Ok(())
 }
