@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{NaiveTime, Weekday};
 use serde::Serialize;
@@ -156,9 +157,11 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 fn syntax_message(text: &str, error: &toml::de::Error) -> String {
     match error.span() {
         Some(span) => {
-            let line = text[..span.start.min(text.len())]
-                .bytes()
-                .filter(|b| *b == b'\n')
+            // 글자 경계에 기대지 않도록 바이트로 센다.
+            let end = span.start.min(text.len());
+            let line = text.as_bytes()[..end]
+                .iter()
+                .filter(|b| **b == b'\n')
                 .count()
                 + 1;
             format!("설정 파일 문법 오류 (줄 {line})")
@@ -210,7 +213,7 @@ impl Reader<'_> {
     }
 
     fn uint(&self, path: &str, default: u32, min: u32) -> Result<u32, ConfigError> {
-        let message = format!("{min} 이상의 정수여야 함");
+        let message = min_message(min);
         match self.get(path)? {
             None => Ok(default),
             Some(Value::Integer(i)) => u32::try_from(*i)
@@ -256,6 +259,36 @@ impl Reader<'_> {
 
 const TIME_FORMAT: &str = "%H:%M";
 
+/// 0이면 동작하지 않는 항목의 최솟값. `load`와 `save`가 같은 값을 쓴다.
+const HEARTBEAT_MIN: u32 = 1;
+const POMODORO_MIN: u32 = 1;
+
+fn min_message(min: u32) -> String {
+    format!("{min} 이상의 정수여야 함")
+}
+
+/// `load`가 거부하는 값을 `save`도 거부한다. 저장한 파일은 항상 다시 읽힌다.
+fn validate(config: &Config) -> Result<(), ConfigError> {
+    let checks = [
+        (
+            "timer.heartbeat_seconds",
+            config.timer.heartbeat_seconds,
+            HEARTBEAT_MIN,
+        ),
+        (
+            "timer.pomodoro_minutes",
+            config.timer.pomodoro_minutes,
+            POMODORO_MIN,
+        ),
+    ];
+    for (field, value, min) in checks {
+        if value < min {
+            return Err(invalid(field, &min_message(min)));
+        }
+    }
+    Ok(())
+}
+
 fn from_table(table: &Table) -> Result<Config, ConfigError> {
     let d = Config::default();
     let r = Reader { root: table };
@@ -274,9 +307,17 @@ fn from_table(table: &Table) -> Result<Config, ConfigError> {
                 d.timer.idle_pause_minutes,
                 0,
             )?,
-            heartbeat_seconds: r.uint("timer.heartbeat_seconds", d.timer.heartbeat_seconds, 1)?,
+            heartbeat_seconds: r.uint(
+                "timer.heartbeat_seconds",
+                d.timer.heartbeat_seconds,
+                HEARTBEAT_MIN,
+            )?,
             pomodoro_enabled: r.bool("timer.pomodoro_enabled", d.timer.pomodoro_enabled)?,
-            pomodoro_minutes: r.uint("timer.pomodoro_minutes", d.timer.pomodoro_minutes, 1)?,
+            pomodoro_minutes: r.uint(
+                "timer.pomodoro_minutes",
+                d.timer.pomodoro_minutes,
+                POMODORO_MIN,
+            )?,
         },
         picker: Picker {
             show_overdue: r.bool("picker.show_overdue", d.picker.show_overdue)?,
@@ -310,6 +351,7 @@ fn schedule(r: &Reader, prefix: &str, d: &RetroSchedule) -> Result<RetroSchedule
 /// 설정을 저장한다. 임시 파일에 쓴 뒤 바꿔치기해, 도중에 실패해도 기존 파일이 망가지지 않는다.
 /// 저장하는 항목은 `Config`에 있는 것뿐이라 토큰은 파일에 들어갈 수 없다.
 pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
+    validate(config)?;
     let text = toml::to_string(&FileConfig::from(config))
         .map_err(|_| ConfigError::Io("설정 직렬화 실패".to_string()))?;
     let io = |what: &str| {
@@ -319,25 +361,33 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(io("설정 폴더 만들기 실패"))?;
     }
+    // 호출마다 고유한 임시 파일이라 동시에 저장해도 서로의 임시 파일을 건드리지 않는다.
     let temp = temp_path(path);
     let written = write_synced(&temp, text.as_bytes()).map_err(io("임시 파일 쓰기 실패"));
     let result = written.and_then(|()| fs::rename(&temp, path).map_err(io("설정 파일 교체 실패")));
     if result.is_err() {
-        // 실패해도 임시 파일을 남기지 않는다. 기존 설정 파일은 건드리지 않았다.
+        // 실패해도 자기 임시 파일만 지운다. 기존 설정 파일은 건드리지 않았다.
         let _ = fs::remove_file(&temp);
     }
     result
 }
 
+/// 임시 파일 이름: 파일명, 프로세스 id, 프로세스 안의 호출 번호. 호출마다 다르다.
 fn temp_path(path: &Path) -> PathBuf {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
         .map_or_else(|| "config".into(), |n| n.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{call}.tmp", std::process::id()))
 }
 
+/// 새 파일로만 연다(`create_new`). 이미 있으면 다른 저장의 임시 파일이므로 덮어쓰지 않고 오류.
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = fs::File::create(path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
