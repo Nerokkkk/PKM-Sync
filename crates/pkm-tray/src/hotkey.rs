@@ -43,16 +43,72 @@ pub enum HotkeyParseError {
 }
 
 impl fmt::Display for HotkeyParseError {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("구현: 개발자")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("단축키가 비어 있음"),
+            Self::NoModifier => {
+                f.write_str("단축키에는 Ctrl, Alt, Shift, Win 중 하나 이상이 필요함")
+            }
+            Self::Malformed => f.write_str("단축키 모양이 잘못됨 (예: Ctrl+Alt+F)"),
+            Self::UnknownKey(name) => write!(f, "모르는 키 이름: {name}"),
+        }
     }
 }
 
 impl std::error::Error for HotkeyParseError {}
 
 /// `Ctrl+Alt+F` 같은 문자열을 해석한다. 대소문자와 공백을 무시한다.
-pub fn parse_hotkey(_text: &str) -> Result<Hotkey, HotkeyParseError> {
-    todo!("구현: 개발자")
+pub fn parse_hotkey(text: &str) -> Result<Hotkey, HotkeyParseError> {
+    if text.trim().is_empty() {
+        return Err(HotkeyParseError::Empty);
+    }
+    let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(HotkeyParseError::Malformed);
+    }
+    let mut modifiers = Modifiers::default();
+    let mut keys = Vec::new();
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.ctrl = true,
+            "alt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "win" => modifiers.win = true,
+            _ => keys.push(parse_key(part)?),
+        }
+    }
+    let key = match keys.as_slice() {
+        [key] => *key,
+        _ => return Err(HotkeyParseError::Malformed),
+    };
+    if modifiers == Modifiers::default() {
+        return Err(HotkeyParseError::NoModifier);
+    }
+    Ok(Hotkey { modifiers, key })
+}
+
+/// 주 키 한 조각: 글자 한 자, 숫자 한 자, F1~F24.
+fn parse_key(part: &str) -> Result<Key, HotkeyParseError> {
+    let unknown = || HotkeyParseError::UnknownKey(part.to_string());
+    let mut chars = part.chars();
+    let (Some(first), rest) = (chars.next(), chars.as_str()) else {
+        return Err(unknown());
+    };
+    if rest.is_empty() {
+        return match first {
+            'a'..='z' | 'A'..='Z' => Ok(Key::Letter(first.to_ascii_uppercase())),
+            '0'..='9' => Ok(Key::Digit(first as u8 - b'0')),
+            _ => Err(unknown()),
+        };
+    }
+    let number = match first {
+        'f' | 'F' if rest.bytes().all(|b| b.is_ascii_digit()) => rest.parse::<u8>().ok(),
+        _ => None,
+    };
+    match number {
+        Some(n) if (1..=24).contains(&n) => Ok(Key::Function(n)),
+        _ => Err(unknown()),
+    }
 }
 
 /// 단축키로 하는 동작.
@@ -66,13 +122,20 @@ pub enum HotkeyAction {
 impl HotkeyAction {
     /// 로그와 알림에 쓰는 동작 이름: 시작, 일시정지/재개, 종료.
     pub fn label(self) -> &'static str {
-        todo!("구현: 개발자")
+        match self {
+            Self::Start => "시작",
+            Self::PauseResume => "일시정지/재개",
+            Self::Stop => "종료",
+        }
     }
 }
 
 /// 다른 프로그램이 먼저 잡아 등록에 실패했을 때의 알림 문구. 동작 이름과 단축키를 담는다.
-pub fn registration_failed_message(_action: HotkeyAction, _hotkey_text: &str) -> String {
-    todo!("구현: 개발자")
+pub fn registration_failed_message(action: HotkeyAction, hotkey_text: &str) -> String {
+    format!(
+        "단축키 등록 실패: {}({hotkey_text}). 다른 프로그램이 이미 쓰고 있을 수 있습니다. 설정에서 다른 조합으로 바꿔 주세요.",
+        action.label()
+    )
 }
 
 #[cfg(test)]

@@ -1,13 +1,31 @@
 //! 단일 실행: 이름 있는 뮤텍스로 이미 실행 중인지 확인한다. 윈도우 전용. (작업 카드 11 기준 7)
 
-/// 살아 있는 동안 뮤텍스를 쥔다. 떨어뜨리면 놓는다.
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
+
+/// 살아 있는 동안 뮤텍스를 쥔다. 떨어뜨리면 놓는다. 프로세스가 강제로 끝나도 운영체제가 놓는다.
 pub struct InstanceGuard {
-    _private: (),
+    handle: HANDLE,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        // 놓는 데 실패해도 할 수 있는 일이 없다. 프로세스가 끝나면 운영체제가 정리한다.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
 }
 
 /// `name` 뮤텍스를 처음 잡으면 `Some`, 이미 다른 곳(같은 프로세스 포함)이 쥐고 있으면 `None`.
-pub fn acquire_single_instance(_name: &str) -> Option<InstanceGuard> {
-    todo!("구현: 개발자")
+/// 뮤텍스를 만들 수 없는 오류도 `None`으로 본다(두 번째 실행을 막는 쪽이 안전하다).
+pub fn acquire_single_instance(name: &str) -> Option<InstanceGuard> {
+    let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.ok()?;
+    // CreateMutexW는 이미 있어도 핸들을 돌려주고, 그때만 마지막 오류가 ERROR_ALREADY_EXISTS다.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let _ = unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(InstanceGuard { handle })
 }
 
 #[cfg(test)]

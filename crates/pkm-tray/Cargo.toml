@@ -13,10 +13,35 @@ name = "pkm-tray"
 path = "src/main.rs"
 
 [dependencies]
-# 설정(단축키)을 읽을 때 pkm-core를 추가한다. 구현: 개발자.
+# 설정(단축키)을 읽는다.
+pkm-core = { path = "../pkm-core" }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
-# 윈도우 전용 의존성은 여기에만 둔다 (트레이·전역 단축키·egui·토스트 등). 구현: 개발자.
+# 윈도우 전용 의존성은 여기에만 둔다 (트레이·창·egui·토스트).
+# 전역 단축키는 global-hotkey 대신 숨김 창에 RegisterHotKey로 직접 등록한다: WM_HOTKEY를 같은 창 프로시저가 받는다.
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "UI_Notifications",
+] }
+tray-icon = "0.28.0"
+winit = "0.30.13"
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "system_fonts"] }
+tauri-winrt-notification = "0.8.1"
 
 [dev-dependencies]
 toml = "1.2.3"

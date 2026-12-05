@@ -4,4 +4,22 @@
 pub mod hotkey;
 
 #[cfg(windows)]
+pub mod app;
+#[cfg(windows)]
+pub mod hotkeys;
+#[cfg(windows)]
+pub mod log;
+#[cfg(windows)]
+pub mod notify;
+#[cfg(windows)]
+pub mod shortcut;
+#[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod tray;
+#[cfg(windows)]
+pub mod ui;
+#[cfg(windows)]
+pub mod watcher;
+#[cfg(windows)]
+pub mod win_events;
