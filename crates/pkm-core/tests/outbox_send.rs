@@ -104,7 +104,10 @@ fn process_due_skips_rows_not_yet_due() {
         .conn()
         .execute(
             "UPDATE outbox SET next_try_at = ?1 WHERE session_id = ?2",
-            params![(t0() + mins(5)).to_rfc3339(), b],
+            params![
+                (t0() + mins(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                b
+            ],
         )
         .unwrap();
     let src = FakeSource::default();
