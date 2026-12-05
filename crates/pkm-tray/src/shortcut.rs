@@ -10,7 +10,8 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
@@ -28,16 +29,51 @@ fn shortcut_path(name: &str) -> Option<PathBuf> {
     )
 }
 
+/// 바로가기 이름이 파일 이름 하나로만 쓰이는지 검사한다. 경로 구분자, `..`, 파일 이름에 못 쓰는 글자는 거부한다.
+/// 이름이 시작 메뉴 폴더 밖의 경로를 가리키는 일을 막는다.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("바로가기 이름이 비어 있음".into());
+    }
+    if name.contains("..") {
+        return Err("바로가기 이름에 '..'을 쓸 수 없음".into());
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return Err("바로가기 이름에 경로 구분자나 파일 이름에 못 쓰는 글자가 있음".into());
+    }
+    Ok(())
+}
+
+/// 성공한 `CoInitializeEx`마다 짝이 되는 `CoUninitialize`를 부른다.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init() -> Self {
+        // 이미 다른 방식으로 초기화돼 있으면(RPC_E_CHANGED_MODE) 실패이므로 해제하지 않고 그대로 쓴다.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// 시작 메뉴에 `aumid`가 든 바로가기를 만든다. 만든 경로를 돌려준다. 호출 스레드에서 COM을 쓴다.
 pub fn ensure(aumid: &str, name: &str) -> Result<PathBuf, String> {
+    validate_name(name)?;
     let path = shortcut_path(name).ok_or("APPDATA가 없음")?;
     let exe = std::env::current_exe().map_err(|e| format!("실행 파일 경로 읽기 실패: {e}"))?;
     let fail = |what: &str| {
         let what = what.to_string();
         move |e: windows::core::Error| format!("{what}: {e}")
     };
-    // 이미 다른 방식으로 초기화돼 있으면(RPC_E_CHANGED_MODE) 그대로 쓴다.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let _com = ComGuard::init();
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
             .map_err(fail("바로가기 개체 만들기 실패"))?;

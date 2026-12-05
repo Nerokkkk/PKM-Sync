@@ -6,7 +6,7 @@ use tauri_winrt_notification::{Scenario, Toast, ToastDismissalReason};
 use windows::core::HSTRING;
 use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
 
-use crate::log::log;
+use crate::log::{display_path, log};
 use crate::shortcut;
 use crate::ui::UiHandle;
 
@@ -17,7 +17,7 @@ const SHORTCUT_NAME: &str = "PKM Sync 포커스 타이머 (시험)";
 /// 시작 메뉴 바로가기를 준비한다. 실패해도 프로그램은 계속 돈다(토스트가 안 뜰 수 있어 대체 창을 쓴다).
 pub fn prepare() {
     match shortcut::ensure(AUMID, SHORTCUT_NAME) {
-        Ok(path) => log(format!("토스트용 바로가기 준비: {}", path.display())),
+        Ok(path) => log(format!("토스트용 바로가기 준비: {}", display_path(&path))),
         Err(e) => log(format!("토스트용 바로가기 준비 실패: {e}")),
     }
 }

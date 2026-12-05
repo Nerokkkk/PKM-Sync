@@ -8,19 +8,16 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use crate::log::log;
+use crate::ui_state::{Applied, UiCommand, UiState};
 
-/// UI 스레드에 보내는 요청.
-enum UiCommand {
-    OpenPicker,
-    Fallback { title: String, text: String },
-    Quit,
-}
+/// UI 스레드가 끝나기를 기다리는 최대 시간. 넘으면 기다리지 않고 프로그램을 계속 끝낸다.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// UI 스레드에 요청을 보내는 쪽. 떨어뜨리면 UI 스레드를 끝내고 기다린다.
 pub struct UiHandle {
@@ -56,9 +53,18 @@ impl UiHandle {
 impl Drop for UiHandle {
     fn drop(&mut self) {
         self.send(UiCommand::Quit);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + JOIN_TIMEOUT;
+        while !thread.is_finished() {
+            if Instant::now() >= deadline {
+                log("UI 스레드 종료를 기다리다 시간이 지나 그대로 끝냅니다");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = thread.join();
     }
 }
 
@@ -94,6 +100,10 @@ fn run(rx: Receiver<UiCommand>, ctx_slot: Arc<Mutex<Option<egui::Context>>>) {
             if let Ok(mut slot) = ctx_slot.lock() {
                 *slot = Some(cc.egui_ctx.clone());
             }
+            // 이 시점 전에 도착해 밀려 있는 명령(대체 창, 종료)을 처리하도록 첫 프레임을 요청한다.
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            cc.egui_ctx.request_repaint();
             Ok(Box::new(UiApp::new(rx)))
         }),
     );
@@ -102,57 +112,35 @@ fn run(rx: Receiver<UiCommand>, ctx_slot: Arc<Mutex<Option<egui::Context>>>) {
     }
 }
 
-struct FallbackWindow {
-    id: u64,
-    title: String,
-    text: String,
-}
+/// 루트 창을 숨겨 두는 프레임 수. eframe은 첫 프레임을 그린 뒤 창을 보이게 하므로 그 뒤에 다시 숨겨야 한다.
+const HIDE_ROOT_FRAMES: u8 = 3;
 
 struct UiApp {
     rx: Receiver<UiCommand>,
-    picker_open: bool,
-    focus_picker: bool,
-    fallbacks: Vec<FallbackWindow>,
-    next_id: u64,
+    state: UiState,
+    hide_root_frames: u8,
 }
 
 impl UiApp {
     fn new(rx: Receiver<UiCommand>) -> Self {
         Self {
             rx,
-            picker_open: false,
-            focus_picker: false,
-            fallbacks: Vec::new(),
-            next_id: 0,
+            state: UiState::default(),
+            hide_root_frames: 0,
         }
     }
 
     fn handle_commands(&mut self, ctx: &egui::Context) {
-        while let Ok(command) = self.rx.try_recv() {
-            match command {
-                UiCommand::OpenPicker => {
-                    if self.picker_open {
-                        self.focus_picker = true;
-                    }
-                    self.picker_open = true;
-                    log("선택 팝업 열기");
-                }
-                UiCommand::Fallback { title, text } => {
-                    self.next_id += 1;
-                    log(format!("대체 창 열기: {title}"));
-                    self.fallbacks.push(FallbackWindow {
-                        id: self.next_id,
-                        title,
-                        text,
-                    });
-                }
-                UiCommand::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+        for applied in self.state.apply_pending(&self.rx) {
+            match applied {
+                Applied::PickerOpened | Applied::PickerFocused => log("선택 팝업 열기"),
+                Applied::FallbackOpened(title) => log(format!("대체 창 열기: {title}")),
+                Applied::QuitRequested => {}
             }
         }
-    }
-
-    fn has_windows(&self) -> bool {
-        self.picker_open || !self.fallbacks.is_empty()
+        if self.state.quit_requested {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 }
 
@@ -160,8 +148,15 @@ impl eframe::App for UiApp {
     /// 루트 창이 숨겨져 있어도 요청이 오면 불린다.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_commands(ctx);
-        if self.has_windows() {
+        if self.hide_root_frames < HIDE_ROOT_FRAMES {
+            self.hide_root_frames += 1;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+        if self.state.keep_painting() {
             // 숨긴 루트 창 안에서 자식 창을 그리려면 한 프레임씩 계속 요청해야 한다.
+            // 마지막 창을 닫은 뒤에도 몇 프레임 더 그려야 닫힌 창이 화면에서 사라진다.
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -169,7 +164,7 @@ impl eframe::App for UiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.picker_open {
+        if self.state.picker_open {
             self.show_picker(&ctx);
         }
         self.show_fallbacks(&ctx);
@@ -182,7 +177,7 @@ impl UiApp {
         let builder = ViewportBuilder::default()
             .with_title("할 일 선택")
             .with_inner_size([420.0, 320.0]);
-        let focus = std::mem::take(&mut self.focus_picker);
+        let focus = std::mem::take(&mut self.state.focus_picker);
         let mut close = false;
         ctx.show_viewport_immediate(id, builder, |ui, _class| {
             if focus {
@@ -202,14 +197,14 @@ impl UiApp {
             }
         });
         if close {
-            self.picker_open = false;
+            self.state.close_picker();
             log("선택 팝업 닫기");
         }
     }
 
     fn show_fallbacks(&mut self, ctx: &egui::Context) {
         let mut closed = Vec::new();
-        for window in &self.fallbacks {
+        for window in &self.state.fallbacks {
             let builder = ViewportBuilder::default()
                 .with_title(window.title.clone())
                 .with_inner_size([380.0, 160.0])
@@ -230,7 +225,7 @@ impl UiApp {
             });
         }
         if !closed.is_empty() {
-            self.fallbacks.retain(|w| !closed.contains(&w.id));
+            self.state.close_fallbacks(&closed);
             log("대체 창 닫기");
         }
     }

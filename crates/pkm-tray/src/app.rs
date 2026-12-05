@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::hotkey::HotkeyAction;
 use crate::hotkeys::register_all;
-use crate::log::{config_file, log, log_file};
+use crate::log::{config_file, display_path, log, log_file};
 use crate::notify;
 use crate::single_instance::acquire_single_instance;
 use crate::tray::{self, TrayCommand};
@@ -35,7 +35,7 @@ pub fn run() -> i32 {
     };
     log("PKM Sync 트레이 시작");
     if let Some(path) = log_file() {
-        log(format!("로그 파일: {}", path.display()));
+        log(format!("로그 파일: {}", display_path(&path)));
     }
     match run_loop() {
         Ok(()) => {

@@ -19,9 +19,15 @@ impl Drop for InstanceGuard {
 /// `name` 뮤텍스를 처음 잡으면 `Some`, 이미 다른 곳(같은 프로세스 포함)이 쥐고 있으면 `None`.
 /// 뮤텍스를 만들 수 없는 오류도 `None`으로 본다(두 번째 실행을 막는 쪽이 안전하다).
 pub fn acquire_single_instance(name: &str) -> Option<InstanceGuard> {
-    let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }.ok()?;
+    // 이름 문자열은 호출이 끝나고 마지막 오류를 읽을 때까지 살려 둔다.
+    // 임시 값이 호출 사이에 해제되면서 마지막 오류 값을 덮어쓰면 이미 있는 뮤텍스를 놓칠 수 있다.
+    let wide_name = HSTRING::from(name);
+    let created = unsafe { CreateMutexW(None, false, &wide_name) };
     // CreateMutexW는 이미 있어도 핸들을 돌려주고, 그때만 마지막 오류가 ERROR_ALREADY_EXISTS다.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    // 다른 호출이 끼기 전에 바로 읽는다.
+    let last_error = unsafe { GetLastError() };
+    let handle = created.ok()?;
+    if last_error == ERROR_ALREADY_EXISTS {
         let _ = unsafe { CloseHandle(handle) };
         return None;
     }
