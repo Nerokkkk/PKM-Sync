@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 pkm-core = { path = "../pkm-core" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

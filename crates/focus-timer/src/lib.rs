@@ -5,6 +5,7 @@
 pub const CRATE_NAME: &str = "focus-timer";
 
 pub mod duration_calc;
+pub mod persist;
 pub mod state_machine;
 
 #[cfg(test)]
