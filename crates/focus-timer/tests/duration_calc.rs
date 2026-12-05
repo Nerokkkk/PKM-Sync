@@ -68,6 +68,13 @@ fn pause_beyond_end_never_makes_negative() {
 }
 
 #[test]
+fn overlapping_pauses_never_make_negative() {
+    // 잘못 겹친 구간이 들어와도 결과는 0 이상이다 (값 자체는 기준이 정하지 않음).
+    let pauses = [closed(0, 100), closed(0, 100), open(50)];
+    assert!(active_seconds(t(0), t(100), &pauses) >= 0);
+}
+
+#[test]
 fn close_session_closes_open_pause_at_close_time() {
     let r = close_session(
         t(0),
