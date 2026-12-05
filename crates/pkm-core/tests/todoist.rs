@@ -501,3 +501,110 @@ fn due_with_numeric_offset_or_lowercase_z_is_fixed_and_list_survives() {
         Some(DueTime::Floating(day.and_hms_opt(14, 30, 0).unwrap()))
     );
 }
+
+// ---- 추가 기준: 고정 시각 할 일의 날짜는 로컬 날짜 (PR #4) ----
+
+fn offset(hours: i32) -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(hours * 3600).unwrap()
+}
+
+/// due.date 하나짜리 할 일을 주입한 로컬 시간대(None이면 기본값)로 받아 Due를 돌려준다.
+fn due_with_local(date: &str, local: Option<chrono::FixedOffset>) -> Due {
+    let mut server = Server::new();
+    let task = task_json(
+        "z",
+        &format!(
+            r#","due":{{"date":"{date}","is_recurring":true,"string":"x","lang":"ko","timezone":"Asia/Seoul"}}"#
+        ),
+    )
+    .replace(r#""due":null,"#, "");
+    let _m = filter_mock(&mut server, "today", page(&[task], "null"));
+    let base = client(&server);
+    let c = match local {
+        Some(off) => base.with_local_offset(off),
+        None => base,
+    };
+    c.today().unwrap().remove(0).due.unwrap()
+}
+
+fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+// 추가 기준 1·3: +09:00에서 23:30Z는 다음 날. 시각 값(UTC 순간)은 그대로.
+#[test]
+fn fixed_due_date_is_local_date_east_of_utc() {
+    let due = due_with_local("2026-12-05T23:30:00Z", Some(offset(9)));
+    assert_eq!(due.date, ymd(2026, 12, 6));
+    assert_eq!(
+        due.time,
+        Some(DueTime::Fixed(
+            Utc.with_ymd_and_hms(2026, 12, 5, 23, 30, 0).unwrap()
+        ))
+    );
+    assert!(due.is_recurring);
+}
+
+// 추가 기준 1·5: -05:00에서 03:00Z는 전날.
+#[test]
+fn fixed_due_date_is_local_date_west_of_utc() {
+    let due = due_with_local("2026-12-06T03:00:00Z", Some(offset(-5)));
+    assert_eq!(due.date, ymd(2026, 12, 5));
+    assert_eq!(
+        due.time,
+        Some(DueTime::Fixed(
+            Utc.with_ymd_and_hms(2026, 12, 6, 3, 0, 0).unwrap()
+        ))
+    );
+}
+
+// 추가 기준 2: 로컬 날짜와 UTC 날짜가 같으면 그대로.
+#[test]
+fn fixed_due_date_same_local_and_utc_day_unchanged() {
+    let due = due_with_local("2026-12-06T09:00:00Z", Some(offset(9)));
+    assert_eq!(due.date, ymd(2026, 12, 6));
+}
+
+// 추가 기준 3: 숫자 오프셋도 같은 규칙. UTC로는 12-05 22:00이지만 +09:00 로컬 날짜는 12-06.
+#[test]
+fn fixed_due_numeric_offset_uses_local_date_and_keeps_instant() {
+    let due = due_with_local("2026-12-06T07:00:00+09:00", Some(offset(9)));
+    assert_eq!(due.date, ymd(2026, 12, 6));
+    assert_eq!(
+        due.time,
+        Some(DueTime::Fixed(
+            Utc.with_ymd_and_hms(2026, 12, 5, 22, 0, 0).unwrap()
+        ))
+    );
+    // 다른 로컬 시간대면 그 시간대의 날짜 (-05:00 → 12-05 17:00)
+    let west = due_with_local("2026-12-06T07:00:00+09:00", Some(offset(-5)));
+    assert_eq!(west.date, ymd(2026, 12, 5));
+}
+
+// 추가 기준 4: 날짜만, 떠 있는 시각은 로컬 시간대와 무관하게 지금과 같다.
+#[test]
+fn date_only_and_floating_due_ignore_local_offset() {
+    for off in [offset(9), offset(-5), offset(0)] {
+        let d = due_with_local("2026-12-05", Some(off));
+        assert_eq!(d.date, ymd(2026, 12, 5), "{off}");
+        assert_eq!(d.time, None);
+        let f = due_with_local("2026-12-05T23:30:00", Some(off));
+        assert_eq!(f.date, ymd(2026, 12, 5), "{off}");
+        assert_eq!(
+            f.time,
+            Some(DueTime::Floating(
+                ymd(2026, 12, 5).and_hms_opt(23, 30, 0).unwrap()
+            ))
+        );
+    }
+}
+
+// 추가 기준 5: 주입하지 않으면 시스템 로컬 시간대(chrono::Local). 기대값도 Local로 계산하므로
+// 어느 PC 시간대에서 돌려도 맞다.
+#[test]
+fn fixed_due_date_defaults_to_system_local() {
+    let instant = Utc.with_ymd_and_hms(2026, 12, 5, 23, 30, 0).unwrap();
+    let expected = instant.with_timezone(&chrono::Local).date_naive();
+    let due = due_with_local("2026-12-05T23:30:00Z", None);
+    assert_eq!(due.date, expected);
+}

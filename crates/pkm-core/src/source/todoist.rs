@@ -5,7 +5,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -46,6 +46,12 @@ impl TodoistClient {
             base_url: base_url.into(),
             agent,
         }
+    }
+
+    /// 고정 시각 할 일의 `Due.date`를 정할 로컬 시간대를 주입한다 (테스트 등).
+    /// 주입하지 않으면 시스템 로컬 시간대(`chrono::Local`)를 쓴다.
+    pub fn with_local_offset(self, _offset: FixedOffset) -> Self {
+        todo!("구현: 개발자")
     }
 
     pub fn base_url(&self) -> &str {
