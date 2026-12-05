@@ -76,9 +76,9 @@ impl TodoistClient {
                 req = req.query("cursor", c);
             }
             let mut resp = check_status(req.call().map_err(transport_error)?)?;
-            let page: Page<T> = resp
-                .body_mut()
-                .read_json()
+            // 본문 읽기 중의 연결 끊김·시간 초과는 다시 시도할 수 있으므로 해석과 분리해서 읽는다.
+            let bytes = resp.body_mut().read_to_vec().map_err(transport_error)?;
+            let page: Page<T> = serde_json::from_slice(&bytes)
                 .map_err(|e| SourceError::Other(format!("응답 해석 실패: {e}")))?;
             all.extend(page.results);
             // 문서는 마지막 쪽을 null로 표시한다. 키가 없거나 빈 문자열도 끝으로 본다.
@@ -154,12 +154,14 @@ impl TaskSource for TodoistClient {
     }
 }
 
-/// 연결 실패·시간 초과 등 전송 오류는 다시 시도할 수 있다. 요청을 만들지 못한 경우만 재시도 불가.
+/// 연결 실패·본문 읽기 중 끊김·시간 초과 등 전송 오류는 다시 시도할 수 있다.
+/// 요청을 만들지 못했거나 본문이 제한 크기를 넘은 경우는 같은 요청을 되풀이해도 소용없다.
 fn transport_error(e: ureq::Error) -> SourceError {
     match e {
         ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::Json(_) => {
             SourceError::Other(format!("요청 만들기 실패: {e}"))
         }
+        ureq::Error::BodyExceedsLimit(_) => SourceError::Other(format!("응답이 너무 큼: {e}")),
         _ => SourceError::Retryable(format!("연결 실패: {e}")),
     }
 }
@@ -255,15 +257,16 @@ impl TryFrom<ApiDue> for Due {
 
     fn try_from(d: ApiDue) -> Result<Self> {
         let bad = || parse_error("due.date 형식");
-        let (date, time) = if let Some((day, _)) = d.date.split_once('T') {
+        let (date, time) = if let Some((day, _)) = d.date.split_once(['T', 't']) {
             let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| bad())?;
-            let time = if d.date.ends_with('Z') {
-                let utc = DateTime::parse_from_rfc3339(&d.date).map_err(|_| bad())?;
-                DueTime::Fixed(utc.with_timezone(&Utc))
-            } else {
-                let naive = NaiveDateTime::parse_from_str(&d.date, "%Y-%m-%dT%H:%M:%S%.f")
-                    .map_err(|_| bad())?;
-                DueTime::Floating(naive)
+            // 오프셋(Z, z, +09:00 등)이 붙은 RFC 3339면 고정 시각, 아니면 떠 있는 시각이다.
+            let time = match DateTime::parse_from_rfc3339(&d.date) {
+                Ok(fixed) => DueTime::Fixed(fixed.with_timezone(&Utc)),
+                Err(_) => {
+                    let naive = NaiveDateTime::parse_from_str(&d.date, "%Y-%m-%dT%H:%M:%S%.f")
+                        .map_err(|_| bad())?;
+                    DueTime::Floating(naive)
+                }
             };
             (date, Some(time))
         } else {

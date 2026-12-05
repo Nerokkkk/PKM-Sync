@@ -3,6 +3,9 @@
 //! 응답 모양은 공식 문서 기준: https://developer.todoist.com/api/v1/
 //! (목록은 {"results": [...], "next_cursor": ...}, 시각은 due.date 한 필드에 담김)
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
 use chrono::{NaiveDate, TimeZone, Utc};
 use mockito::{Matcher, Server, ServerGuard};
 use pkm_core::source::todoist::TodoistClient;
@@ -429,4 +432,72 @@ fn default_base_url_is_todoist() {
 fn base_url_can_be_overridden() {
     let c = TodoistClient::with_base_url(TOKEN, "http://127.0.0.1:1234");
     assert_eq!(c.base_url(), "http://127.0.0.1:1234");
+}
+
+// ---- 리뷰 수정 (PR #4) ----
+
+/// 200 헤더와 본문 일부만 보내고 연결을 끊는 서버. 본문 읽기 중의 전송 오류를 만든다.
+#[test]
+fn connection_dropped_mid_body_is_retryable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"results\":[",
+            )
+            .unwrap();
+        // 약속한 길이(1000바이트)를 채우지 않고 연결을 닫는다.
+    });
+    let err = TodoistClient::with_base_url(TOKEN, url)
+        .today()
+        .unwrap_err();
+    server.join().unwrap();
+    assert!(matches!(err, SourceError::Retryable(_)), "{err:?}");
+}
+
+#[test]
+fn malformed_json_body_is_other_not_retryable() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", "/api/v1/tasks/filter")
+        .match_query(Matcher::Any)
+        .with_body("not json")
+        .create();
+    let err = client(&server).today().unwrap_err();
+    assert!(matches!(err, SourceError::Other(_)), "{err:?}");
+}
+
+#[test]
+fn due_with_numeric_offset_or_lowercase_z_is_fixed_and_list_survives() {
+    let mut server = Server::new();
+    let with_due = |id: &str, date: &str| {
+        task_json(
+            id,
+            &format!(
+                r#","due":{{"date":"{date}","is_recurring":false,"string":"x","lang":"ko","timezone":"Asia/Seoul"}}"#
+            ),
+        )
+        .replace(r#""due":null,"#, "")
+    };
+    let tasks = [
+        with_due("o1", "2026-12-05T14:30:00+09:00"),
+        with_due("o2", "2026-12-05T05:30:00z"),
+        with_due("o3", "2026-12-05T14:30:00"),
+    ];
+    let _m = filter_mock(&mut server, "today", page(&tasks, "null"));
+    let got = client(&server).today().unwrap();
+    let utc = Utc.with_ymd_and_hms(2026, 12, 5, 5, 30, 0).unwrap();
+    let time = |i: usize| got[i].due.as_ref().unwrap().time;
+    assert_eq!(time(0), Some(DueTime::Fixed(utc)));
+    assert_eq!(time(1), Some(DueTime::Fixed(utc)));
+    // 오프셋이 없으면 여전히 떠 있는 시각
+    let day = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+    assert_eq!(
+        time(2),
+        Some(DueTime::Floating(day.and_hms_opt(14, 30, 0).unwrap()))
+    );
 }
