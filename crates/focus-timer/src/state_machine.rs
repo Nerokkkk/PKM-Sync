@@ -275,14 +275,19 @@ fn pause(session: &Session, start: DateTime<Utc>, reason: PauseReason, auto: boo
 
 fn resume(session: &Session, now: DateTime<Utc>) -> Step {
     let mut running = session.clone();
+    // 시계가 뒤로 밀려 now가 열린 구간 시작보다 앞서면 구간 시작으로 보정한다.
+    // 구간 끝, last_resume, 효과의 시각이 모두 같은 값이어야 서비스 기록과 상태가 어긋나지 않는다.
+    let at = running
+        .pauses
+        .iter()
+        .filter(|p| p.end.is_none())
+        .map(|p| p.start)
+        .fold(now, DateTime::max);
     for p in running.pauses.iter_mut().filter(|p| p.end.is_none()) {
-        p.end = Some(now.max(p.start));
+        p.end = Some(at);
     }
-    running.last_resume = Some(now);
-    (
-        State::Running(running),
-        vec![Effect::PauseEnded { at: now }],
-    )
+    running.last_resume = Some(at);
+    (State::Running(running), vec![Effect::PauseEnded { at }])
 }
 
 fn calc_stop(session: &Session, now: DateTime<Utc>) -> Closed {

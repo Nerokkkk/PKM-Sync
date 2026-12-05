@@ -1,5 +1,5 @@
-//! focus-timer: 집중 타이머 상태 기계·세션 기록.
-//! 아직 기능 없음. 뼈대만 존재.
+//! focus-timer: 집중 타이머의 순수 로직.
+//! `duration_calc`(실제 작업시간 계산)와 `state_machine`(상태 전이와 효과). 세션 기록 서비스는 이후 카드.
 
 /// 크레이트 이름. 워크스페이스 연결 확인용.
 pub const CRATE_NAME: &str = "focus-timer";
