@@ -123,7 +123,12 @@ fn task_maps_due_date_floating_fixed_and_recurring() {
         .replace(r#""due":null,"#, ""),
     ];
     let _m = filter_mock(&mut server, "today", page(&tasks, "null"));
-    let got = client(&server).today().unwrap();
+    // 고정 시각(05:30Z)의 날짜는 로컬 시간대에 따라 달라진다. 기대값 12-05에 맞는 +09:00을
+    // 주입해 실행하는 PC의 시간대와 무관하게 한다.
+    let got = client(&server)
+        .with_local_offset(offset(9))
+        .today()
+        .unwrap();
     let day = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
 
     assert_eq!(
