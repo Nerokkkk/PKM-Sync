@@ -4,9 +4,11 @@
 pub const CRATE_NAME: &str = "pkm-core";
 
 pub mod clock;
+pub mod config;
 pub mod outbox;
 pub mod source;
 pub mod store;
+pub mod token;
 
 #[cfg(test)]
 mod tests {
