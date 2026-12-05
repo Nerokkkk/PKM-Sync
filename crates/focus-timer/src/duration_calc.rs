@@ -1,7 +1,7 @@
 //! 실제 작업시간 계산 순수 함수. (작업 카드 5, TRD 7장, SDD 4장·11장)
 //! 시계를 직접 읽지 않는다. 모든 시각은 UTC 인자로 받는다.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 /// 일시정지 구간. `end`가 `None`이면 아직 끝나지 않은 구간.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,27 +56,28 @@ pub fn active_seconds(start: DateTime<Utc>, end: DateTime<Utc>, pauses: &[Pause]
         .collect();
     spans.sort();
 
-    let mut paused = 0;
+    // 구간마다 초로 내리면 소수 초가 사라져 일시정지가 줄고 실제 시간이 부푼다. 끝에서 한 번만 내린다.
+    let mut paused = Duration::zero();
     let mut current: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
     for (from, to) in spans {
         current = match current {
             Some((cur_from, cur_to)) if from <= cur_to => Some((cur_from, cur_to.max(to))),
             Some((cur_from, cur_to)) => {
-                paused += (cur_to - cur_from).num_seconds();
+                paused += cur_to - cur_from;
                 Some((from, to))
             }
             None => Some((from, to)),
         };
     }
     if let Some((from, to)) = current {
-        paused += (to - from).num_seconds();
+        paused += to - from;
     }
-    ((end - start).num_seconds() - paused).max(0)
+    ((end - start) - paused).num_seconds().max(0)
 }
 
 /// 초 → 기록 분. 반올림(30초 이상 올림), 최소 1분.
 pub fn to_minutes(seconds: i64) -> u32 {
-    let rounded = (seconds.max(0) + 30) / 60;
+    let rounded = seconds.max(0).saturating_add(30) / 60;
     u32::try_from(rounded).unwrap_or(u32::MAX).max(1)
 }
 
@@ -118,7 +119,8 @@ pub fn close_session(start: DateTime<Utc>, pauses: &[Pause], reason: CloseReason
         .iter()
         .map(|p| Pause {
             start: p.start,
-            end: Some(p.end.unwrap_or(end)),
+            // 열린 구간의 시작이 마감보다 늦은 비정상 입력에서도 끝이 시작보다 앞서지 않게 한다.
+            end: Some(p.end.unwrap_or_else(|| p.start.max(end))),
         })
         .collect();
     let active = active_seconds(start, end, &pauses);
