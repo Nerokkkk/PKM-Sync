@@ -290,3 +290,66 @@ fn transition_is_deterministic() {
         assert_eq!(a, b, "{e:?}");
     }
 }
+
+// ---- PR #8 리뷰 지적 회귀: 일시정지 중 시계가 뒤로 밀린 뒤 재개 ----
+
+// (1) now < 구간 시작으로 Resume하면 PauseEnded.at, 구간 끝, last_resume이 모두 같은 보정 시각(구간 시작).
+#[test]
+fn resume_before_pause_start_uses_corrected_time_everywhere() {
+    // 300초에 일시정지, 시계가 밀려 250초에 재개
+    let (s, fx) = transition(&paused_at(300), TimerEvent::Resume, t(250));
+    assert_eq!(fx, vec![Effect::PauseEnded { at: t(300) }]);
+    match s {
+        State::Running(sess) => {
+            assert_eq!(
+                sess.pauses,
+                vec![Pause {
+                    start: t(300),
+                    end: Some(t(300))
+                }]
+            );
+            assert_eq!(sess.last_resume, Some(t(300)));
+        }
+        other => panic!("Running이 아님: {other:?}"),
+    }
+}
+
+// (2) 그 뒤 마지막 입력이 더 이른 무입력 AutoPause가 와도 직전 재개(보정 시각)보다 앞서지 않는다.
+#[test]
+fn idle_autopause_after_clock_rollback_resume_not_before_corrected_resume() {
+    let (s, _) = transition(&paused_at(300), TimerEvent::Resume, t(250));
+    let (s2, fx) = transition(
+        &s,
+        TimerEvent::AutoPause {
+            reason: PauseReason::Idle,
+            at: t(200),
+        },
+        t(400),
+    );
+    assert!(matches!(s2, State::Paused(_)));
+    assert!(
+        fx.contains(&Effect::PauseStarted {
+            at: t(300),
+            reason: PauseReason::Idle
+        }),
+        "{fx:?}"
+    );
+    // 새 구간이 직전 구간보다 앞서 시작하지 않는다.
+    if let State::Paused(sess) = s2 {
+        let starts: Vec<_> = sess.pauses.iter().map(|p| p.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{starts:?}");
+    }
+}
+
+// 정상 재개(now >= 시작)는 그대로 now. 경계(now == 시작)도 같다.
+#[test]
+fn resume_at_or_after_pause_start_uses_now() {
+    for (resume_at, expected) in [(300, 300), (420, 420)] {
+        let (s, fx) = transition(&paused_at(300), TimerEvent::Resume, t(resume_at));
+        assert_eq!(fx, vec![Effect::PauseEnded { at: t(expected) }]);
+        match s {
+            State::Running(sess) => assert_eq!(sess.last_resume, Some(t(expected))),
+            other => panic!("Running이 아님: {other:?}"),
+        }
+    }
+}
