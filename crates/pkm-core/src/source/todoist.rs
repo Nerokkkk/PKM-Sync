@@ -5,7 +5,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -22,6 +22,8 @@ pub struct TodoistClient {
     token: String,
     base_url: String,
     agent: ureq::Agent,
+    /// 고정 시각 할 일의 날짜를 정할 로컬 시간대. `None`이면 시스템 로컬 시간대(`chrono::Local`).
+    local_offset: Option<FixedOffset>,
 }
 
 impl TodoistClient {
@@ -45,13 +47,16 @@ impl TodoistClient {
             token: token.into(),
             base_url: base_url.into(),
             agent,
+            local_offset: None,
         }
     }
 
     /// 고정 시각 할 일의 `Due.date`를 정할 로컬 시간대를 주입한다 (테스트 등).
     /// 주입하지 않으면 시스템 로컬 시간대(`chrono::Local`)를 쓴다.
-    pub fn with_local_offset(self, _offset: FixedOffset) -> Self {
-        todo!("구현: 개발자")
+    /// `DueTime::Fixed` 값(UTC 순간) 자체는 바뀌지 않고 날짜만 이 시간대 기준이 된다.
+    pub fn with_local_offset(mut self, offset: FixedOffset) -> Self {
+        self.local_offset = Some(offset);
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -99,7 +104,7 @@ impl TodoistClient {
     fn tasks(&self, filter: &str) -> Result<Vec<Task>> {
         self.get_all::<ApiTask>("/api/v1/tasks/filter", &[("query", filter)])?
             .into_iter()
-            .map(Task::try_from)
+            .map(|t| t.into_task(self.local_offset))
             .collect()
     }
 }
@@ -230,10 +235,9 @@ fn parse_error(what: &str) -> SourceError {
     SourceError::Other(format!("응답 해석 실패: {what}"))
 }
 
-impl TryFrom<ApiTask> for Task {
-    type Error = SourceError;
-
-    fn try_from(t: ApiTask) -> Result<Self> {
+impl ApiTask {
+    fn into_task(self, local: Option<FixedOffset>) -> Result<Task> {
+        let t = self;
         let priority = match t.priority {
             4 => Priority::P1,
             3 => Priority::P2,
@@ -252,22 +256,29 @@ impl TryFrom<ApiTask> for Task {
             title: t.content,
             project_id: t.project_id,
             priority,
-            due: t.due.map(Due::try_from).transpose()?,
+            due: t.due.map(|d| d.into_due(local)).transpose()?,
             planned_minutes,
         })
     }
 }
 
-impl TryFrom<ApiDue> for Due {
-    type Error = SourceError;
-
-    fn try_from(d: ApiDue) -> Result<Self> {
+impl ApiDue {
+    /// 고정 시각이면 `date`를 `local`(없으면 시스템 로컬) 시간대의 날짜로 바꾼다.
+    fn into_due(self, local: Option<FixedOffset>) -> Result<Due> {
+        let d = self;
         let bad = || parse_error("due.date 형식");
         let (date, time) = if let Some((day, _)) = d.date.split_once(['T', 't']) {
-            let date = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| bad())?;
+            let mut date = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| bad())?;
             // 오프셋(Z, z, +09:00 등)이 붙은 RFC 3339면 고정 시각, 아니면 떠 있는 시각이다.
             let time = match DateTime::parse_from_rfc3339(&d.date) {
-                Ok(fixed) => DueTime::Fixed(fixed.with_timezone(&Utc)),
+                Ok(fixed) => {
+                    let instant = fixed.with_timezone(&Utc);
+                    date = match local {
+                        Some(offset) => instant.with_timezone(&offset).date_naive(),
+                        None => instant.with_timezone(&Local).date_naive(),
+                    };
+                    DueTime::Fixed(instant)
+                }
                 Err(_) => {
                     let naive = NaiveDateTime::parse_from_str(&d.date, "%Y-%m-%dT%H:%M:%S%.f")
                         .map_err(|_| bad())?;
