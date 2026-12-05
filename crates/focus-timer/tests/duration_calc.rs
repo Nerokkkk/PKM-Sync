@@ -283,3 +283,59 @@ fn same_input_same_output_far_from_now() {
         );
     }
 }
+
+// ---- PR #7 리뷰 지적 회귀 ----
+
+/// 밀리초 단위 시각.
+fn tm(ms: i64) -> DateTime<Utc> {
+    t(0) + Duration::milliseconds(ms)
+}
+
+fn closed_ms(start: i64, end: i64) -> Pause {
+    Pause {
+        start: tm(start),
+        end: Some(tm(end)),
+    }
+}
+
+// 1) 구간마다 소수 초를 버린 뒤 합산하면 일시정지가 줄어 실제 시간이 부푼다.
+// 119.0초 세션에 29.9초 일시정지 2회 → 실제 59.2초 → 59초, 자동 버림.
+#[test]
+fn fractional_pauses_do_not_inflate_active_time() {
+    let pauses = [closed_ms(10_000, 39_900), closed_ms(50_000, 79_900)];
+    assert_eq!(active_seconds(tm(0), tm(119_000), &pauses), 59);
+    let r = close_session(tm(0), &pauses, CloseReason::Stop { at: tm(119_000) });
+    assert_eq!(r.active_seconds, 59);
+    assert_eq!(r.outcome, Outcome::AutoDiscard);
+}
+
+// 1) 보충: 세션 길이 자체에 소수 초가 있어도 내림한 값 (119.6초 → 119초).
+#[test]
+fn fractional_session_length_is_floored() {
+    assert_eq!(active_seconds(tm(0), tm(119_600), &[]), 119);
+    // 일시정지 0.6초 + 0.6초 = 1.2초 → 120.0 − 1.2 = 118.8초 → 118초
+    let pauses = [closed_ms(1_000, 1_600), closed_ms(2_000, 2_600)];
+    assert_eq!(active_seconds(tm(0), tm(120_000), &pauses), 118);
+}
+
+// 2) 열린 구간이 둘 이상인 비정상 입력에서도 끝이 시작보다 앞서는 구간을 돌려주지 않는다.
+#[test]
+fn multiple_open_pauses_never_yield_inverted_spans() {
+    let r = close_session(
+        t(0),
+        &[open(600), open(800)],
+        CloseReason::Stop { at: t(1500) },
+    );
+    for p in &r.pauses {
+        let end = p.end.expect("모든 구간이 닫혀야 함");
+        assert!(end >= p.start, "끝이 시작보다 앞섬: {p:?}");
+    }
+    assert!(r.active_seconds >= 0);
+}
+
+// 3) 아주 큰 초에서도 디버그 빌드에서 패닉 없이 값을 돌려준다 (u32 상한으로 포화).
+#[test]
+fn to_minutes_does_not_overflow_on_huge_input() {
+    assert_eq!(to_minutes(i64::MAX), u32::MAX);
+    assert_eq!(to_minutes(i64::MAX - 29), u32::MAX);
+}
