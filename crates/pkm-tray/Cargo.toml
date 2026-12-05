@@ -1,0 +1,22 @@
+[package]
+name = "pkm-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 윈도우 트레이 시험 구현 (작업 카드 11). 순수 로직(lib)과 윈도우 전용 실행(bin)을 나눈다.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pkm-tray"
+path = "src/main.rs"
+
+[dependencies]
+# 설정(단축키)을 읽을 때 pkm-core를 추가한다. 구현: 개발자.
+
+# 윈도우 전용 의존성은 여기에만 둔다 (트레이·전역 단축키·egui·토스트 등). 구현: 개발자.
+[target.'cfg(windows)'.dependencies]
+
+[dev-dependencies]
+toml = "1.2.3"
