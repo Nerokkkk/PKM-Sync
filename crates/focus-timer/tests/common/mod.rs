@@ -1,6 +1,8 @@
 //! 상태 기계 테스트 공통 준비: 할 일, 시각, 이벤트 연쇄 실행, 효과 찾기. (작업 카드 6)
 #![allow(dead_code)] // 테스트 파일마다 쓰는 도우미가 다르다.
 
+pub mod db;
+
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use focus_timer::state_machine::{transition, Effect, State, TimerEvent};
 use pkm_core::source::{Due, Priority, Task};
