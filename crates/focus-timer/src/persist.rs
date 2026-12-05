@@ -35,33 +35,82 @@ pub fn apply(store: &mut Store, effects: &[Effect], now: DateTime<Utc>) -> rusql
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // 효과들이 가리키는 세션. SessionStarted가 새 세션으로 바꾼다.
-    let mut current: Option<i64> = None;
+    let mut targets = Targets::default();
     for effect in effects {
-        apply_effect(&tx, &mut current, effect, now)?;
+        apply_effect(&tx, &mut targets, effect, now)?;
     }
     tx.commit()
 }
 
+/// 효과가 가리키는 세션. 종류별로 한 번의 `apply` 안에서 처음 필요할 때 한 번만 정한다.
+/// 효과마다 다시 찾으면 앞선 효과가 바꾼 상태(`active_session` 제거, 상태 변경)에 따라 대상이 달라진다.
+#[derive(Default)]
+struct Targets {
+    /// 진행 중 효과(일시정지, 마감, 자동 버림)의 대상: `active_session`의 세션. `SessionStarted`가 새 세션으로 바꾼다.
+    running: Option<i64>,
+    /// 확인 효과(확정, 버림, 대기열)의 대상: `status = 'confirming'`인 가장 최근 세션.
+    confirming: Option<i64>,
+}
+
+impl Targets {
+    fn running(&mut self, tx: &Transaction) -> rusqlite::Result<i64> {
+        Self::resolve(
+            &mut self.running,
+            tx,
+            "SELECT session_id FROM active_session",
+            "진행 중인 세션이 없음",
+        )
+    }
+
+    fn confirming(&mut self, tx: &Transaction) -> rusqlite::Result<i64> {
+        Self::resolve(
+            &mut self.confirming,
+            tx,
+            "SELECT MAX(id) FROM sessions WHERE status = 'confirming'",
+            "확인 대기 중인 세션이 없음",
+        )
+    }
+
+    fn resolve(
+        slot: &mut Option<i64>,
+        tx: &Transaction,
+        sql: &str,
+        missing: &str,
+    ) -> rusqlite::Result<i64> {
+        if let Some(id) = *slot {
+            return Ok(id);
+        }
+        let found: Option<i64> = tx.query_row(sql, [], |r| r.get(0)).optional()?.flatten();
+        let id = found.ok_or_else(|| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                Some(format!("효과의 대상 세션 없음: {missing}")),
+            )
+        })?;
+        *slot = Some(id);
+        Ok(id)
+    }
+}
+
 fn apply_effect(
     tx: &Transaction,
-    current: &mut Option<i64>,
+    targets: &mut Targets,
     effect: &Effect,
     now: DateTime<Utc>,
 ) -> rusqlite::Result<()> {
     match effect {
         Effect::SessionStarted { task, started_at } => {
-            *current = Some(insert_session(tx, task, *started_at)?);
+            targets.running = Some(insert_session(tx, task, *started_at)?);
             Ok(())
         }
         Effect::PauseStarted { .. } | Effect::PauseEnded { .. } => {
-            apply_pause(tx, session_id(tx, current)?, effect)
+            apply_pause(tx, targets.running(tx)?, effect)
         }
         Effect::SessionEnded { .. } | Effect::AutoClosed { .. } | Effect::AutoDiscarded { .. } => {
-            apply_end(tx, session_id(tx, current)?, effect)
+            apply_end(tx, targets.running(tx)?, effect)
         }
         Effect::Confirmed { .. } | Effect::Discarded | Effect::EnqueueOutbox(_) => {
-            apply_confirmation(tx, session_id(tx, current)?, effect, now)
+            apply_confirmation(tx, targets.confirming(tx)?, effect, now)
         }
         // 알림·팝업·질문은 DB와 무관하다.
         Effect::Notify { .. }
@@ -95,14 +144,14 @@ fn apply_end(tx: &Transaction, sid: i64, effect: &Effect) -> rusqlite::Result<()
     match effect {
         Effect::SessionEnded {
             ended_at,
-            pauses,
             active_seconds,
+            ..
         } => {
-            close_pauses(tx, sid, pauses)?;
+            close_open_pauses(tx, sid, *ended_at)?;
             end_session(tx, sid, "confirming", *ended_at, Some(*active_seconds))
         }
-        Effect::AutoClosed { ended_at, pauses } => {
-            close_pauses(tx, sid, pauses)?;
+        Effect::AutoClosed { ended_at, .. } => {
+            close_open_pauses(tx, sid, *ended_at)?;
             end_session(tx, sid, "auto_closed", *ended_at, None)
         }
         Effect::AutoDiscarded { .. } => set_status(tx, sid, "discarded"),
@@ -133,23 +182,6 @@ fn apply_confirmation(
         }
         _ => Ok(()),
     }
-}
-
-/// 효과가 가리키는 세션: 진행 중 세션, 없으면 확인을 기다리는 가장 최근 세션.
-fn session_id(tx: &Transaction, current: &mut Option<i64>) -> rusqlite::Result<i64> {
-    if let Some(id) = *current {
-        return Ok(id);
-    }
-    let id = tx.query_row(
-        "SELECT COALESCE(
-             (SELECT session_id FROM active_session),
-             (SELECT MAX(id) FROM sessions WHERE status = 'confirming'))",
-        [],
-        |r| r.get::<_, Option<i64>>(0),
-    )?;
-    let id = id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    *current = Some(id);
-    Ok(id)
 }
 
 fn insert_session(
@@ -195,16 +227,22 @@ fn set_status(tx: &Transaction, sid: i64, status: &str) -> rusqlite::Result<()> 
     .map(drop)
 }
 
-/// 마감 효과가 닫은 구간을 DB의 열린 `pauses` 행에 반영한다.
-fn close_pauses(tx: &Transaction, sid: i64, pauses: &[Pause]) -> rusqlite::Result<()> {
-    for p in pauses {
-        if let Some(end) = p.end {
-            tx.execute(
-                "UPDATE pauses SET ended_at = ?1
-                 WHERE session_id = ?2 AND started_at = ?3 AND ended_at IS NULL",
-                params![time_text(end), sid, time_text(p.start)],
-            )?;
-        }
+/// 그 세션의 열린 `pauses` 행(`ended_at IS NULL`)을 마감 시각으로 닫는다. 끝 = max(마감 시각, 구간 시작).
+/// 행은 id로 찾고, 시작 시각 문자열의 일치나 형식에 기대지 않는다.
+fn close_open_pauses(tx: &Transaction, sid: i64, ended_at: DateTime<Utc>) -> rusqlite::Result<()> {
+    let open: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, started_at FROM pauses WHERE session_id = ?1 AND ended_at IS NULL",
+        )?;
+        let rows = stmt.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, started_at) in open {
+        let end = ended_at.max(parse_time(1, &started_at)?);
+        tx.execute(
+            "UPDATE pauses SET ended_at = ?1 WHERE id = ?2",
+            params![time_text(end), id],
+        )?;
     }
     Ok(())
 }
