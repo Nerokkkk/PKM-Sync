@@ -20,8 +20,13 @@ pub enum SourceError {
 }
 
 impl fmt::Display for SourceError {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("구현: 개발자")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth => write!(f, "인증 실패 (401): 토큰을 다시 입력해야 합니다"),
+            Self::NotFound => write!(f, "찾을 수 없음 (404)"),
+            Self::Retryable(msg) => write!(f, "일시적 오류, 다시 시도할 수 있음: {msg}"),
+            Self::Other(msg) => write!(f, "오류: {msg}"),
+        }
     }
 }
 
