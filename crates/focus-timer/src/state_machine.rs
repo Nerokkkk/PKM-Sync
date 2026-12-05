@@ -389,7 +389,11 @@ fn from_confirming(
 }
 
 fn confirm_effects(pending: &Pending, minutes: u32, complete: bool) -> Vec<Effect> {
-    let task_id = pending.session.task.id.clone();
+    confirm_effects_for(pending.session.task.id.clone(), minutes, complete)
+}
+
+/// 확정 효과 목록: 확정 기록, 실제 작업시간 댓글, 완료면 할 일 닫기. 복구 확정도 같은 규칙을 쓴다.
+pub(crate) fn confirm_effects_for(task_id: String, minutes: u32, complete: bool) -> Vec<Effect> {
     let mut effects = vec![
         Effect::Confirmed { minutes, complete },
         Effect::EnqueueOutbox(OutboxItem::Comment {
