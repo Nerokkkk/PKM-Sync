@@ -30,8 +30,11 @@ fn reason_text(reason: PauseReason) -> &'static str {
 
 /// 한 번의 전이가 낸 효과 목록을 한 트랜잭션으로 반영한다. 중간에 실패하면 아무것도 남기지 않고 오류를 돌려준다.
 /// `now`는 전이 시각 (전송 대기열 행의 생성 시각 등).
-/// 알림·팝업 같은 DB와 무관한 효과는 건너뛴다.
+/// 알림·팝업 같은 DB와 무관한 효과는 건너뛰고, DB에 쓰는 효과(`Effect::writes_db`)가 하나도 없으면 쓰기 트랜잭션을 열지 않는다.
 pub fn apply(store: &mut Store, effects: &[Effect], now: DateTime<Utc>) -> rusqlite::Result<()> {
+    if !effects.iter().any(Effect::writes_db) {
+        return Ok(());
+    }
     let tx = store
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;

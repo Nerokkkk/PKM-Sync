@@ -74,7 +74,7 @@ impl TimerService {
         if !report.pending.is_empty() {
             ui.push(UiRequest::ReviewRecovered(report.pending));
         }
-        let state = load_state(&store)?;
+        let state = state_from_db(&store)?;
         Ok((
             Self {
                 store,
@@ -158,7 +158,8 @@ impl TimerService {
     }
 
     /// 처리 안 된 복구 세션이 있으면 `Start`·`StopAndStart`를 거부하는 UI 요청.
-    /// 확인 팝업을 기다리는 중(`Confirming`)에는 상태 기계가 팝업을 앞으로 가져오므로 거르지 않는다.
+    /// 이번 실행에서 `Stop`으로 연 확인 팝업(`Confirming`)에는 상태 기계가 팝업을 앞으로 가져오므로 거르지 않는다.
+    /// 이전 실행에서 남은 확인 대기 세션은 `Confirming`이 아니라 복구 대상이라 여기서 거른다.
     fn refuse_start(&self, event: &TimerEvent) -> Option<Vec<UiRequest>> {
         let is_start = matches!(event, TimerEvent::Start(_) | TimerEvent::StopAndStart(_));
         if !is_start || matches!(self.state, State::Confirming(_)) {
@@ -173,12 +174,12 @@ impl TimerService {
     }
 
     /// 복구 처리 뒤 DB에서 상태를 다시 읽는다. 바뀌었으면 상태 갱신 요청을 돌려준다.
-    /// 진행 중이거나 확인 팝업 중인 세션은 DB에 없는 정보(보관한 다음 할 일 등)가 있어 다시 읽지 않는다.
+    /// 진행 중이거나 이번 실행의 확인 팝업 중인 세션은 DB에 없는 정보(보관한 다음 할 일 등)가 있어 다시 읽지 않는다.
     fn reload_state_after_recovery(&mut self) -> rusqlite::Result<Vec<UiRequest>> {
-        if !matches!(self.state, State::Idle | State::Closed { .. }) {
+        if !matches!(self.state, State::Idle) {
             return Ok(vec![]);
         }
-        let next = load_state(&self.store)?;
+        let next = state_from_db(&self.store)?;
         let changed = status_of(&next) != status_of(&self.state);
         self.state = next;
         Ok(if changed {
@@ -187,6 +188,16 @@ impl TimerService {
             vec![]
         })
     }
+}
+
+/// DB에서 읽은 현재 상태. 진행 중 세션(`Running`, `Paused`)만 현재 상태로 올린다.
+/// 확인을 기다리는 세션(`confirming`, `auto_closed`)은 복구 대상이므로 `Idle`로 둔다.
+/// `State::Confirming`은 이번 실행에서 `Stop`으로 연 확인 팝업에만 쓴다.
+fn state_from_db(store: &Store) -> rusqlite::Result<State> {
+    Ok(match load_state(store)? {
+        state @ (State::Running(_) | State::Paused(_)) => state,
+        State::Idle | State::Confirming(_) | State::Closed { .. } => State::Idle,
+    })
 }
 
 fn record_failed(e: &rusqlite::Error) -> UiRequest {
