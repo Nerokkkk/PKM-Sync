@@ -38,6 +38,8 @@ pub struct Pending {
     pub minutes: u32,
     /// 확인 뒤 이어서 시작할 할 일 (`StopAndStart`).
     pub next: Option<Task>,
+    /// 일시정지 중에 종료했는지. [취소]하면 일시정지로 돌아간다.
+    pub was_paused: bool,
 }
 
 /// 타이머 상태.
@@ -96,6 +98,14 @@ pub enum Notice {
     },
     /// "일시정지 중: [할 일]".
     StillPaused { task_title: String },
+    /// "[할 일] 시작" (Master 요청 B). 아래 네 가지 상태 알림은 서비스가 전이 전후 상태로 만든다.
+    Started { task_title: String },
+    /// "[할 일] 일시정지 (작업 N분)". `minutes`는 툴팁과 같은 내림 분.
+    Paused { task_title: String, minutes: u32 },
+    /// "[할 일] 재개".
+    Resumed { task_title: String },
+    /// "[할 일] 종료 - 기록을 확인해 주세요". 확인 팝업과 함께 낸다.
+    Stopped { task_title: String },
 }
 
 /// 확인 팝업 내용.
@@ -149,6 +159,11 @@ pub enum Effect {
         ended_at: DateTime<Utc>,
         pauses: Vec<Pause>,
     },
+    /// 종료 취소: 마감한 세션을 다시 진행 중(`paused`면 일시정지)으로 되돌린다.
+    /// `ended_at`을 지우고, 일시정지로 돌아가면 마지막 구간을 다시 연다.
+    SessionReopened {
+        paused: bool,
+    },
     /// 확정: `confirmed_minutes` 저장.
     Confirmed {
         minutes: u32,
@@ -177,6 +192,7 @@ impl Effect {
             | Effect::PauseStarted { .. }
             | Effect::PauseEnded { .. }
             | Effect::SessionEnded { .. }
+            | Effect::SessionReopened { .. }
             | Effect::AutoDiscarded { .. }
             | Effect::AutoClosed { .. }
             | Effect::Confirmed { .. }
@@ -363,6 +379,7 @@ fn stop(session: &Session, now: DateTime<Utc>, next: Option<Task>) -> Step {
                 active_seconds: closed.active_seconds,
                 minutes,
                 next,
+                was_paused: session.pauses.iter().any(|p| p.end.is_none()),
             };
             (State::Confirming(pending), effects)
         }
@@ -399,6 +416,7 @@ fn from_confirming(
     let mut effects = match event {
         TimerEvent::Confirm { minutes, complete } => confirm_effects(pending, minutes, complete),
         TimerEvent::Discard => vec![Effect::Discarded],
+        TimerEvent::Cancel => return cancel(pending),
         TimerEvent::Start(_) | TimerEvent::Pause | TimerEvent::Resume | TimerEvent::Stop => {
             return (state.clone(), vec![Effect::FocusConfirmDialog]);
         }
@@ -411,6 +429,21 @@ fn from_confirming(
     let (next_state, started) = start_session(task, now);
     effects.extend(started);
     (next_state, effects)
+}
+
+/// 종료 취소. 시작 시각·일시정지 구간은 그대로 두고(팝업이 떠 있던 시간도 작업 시간에 들어간다),
+/// 일시정지 중에 종료했으면 마지막 구간을 다시 연다. 보관한 다음 할 일은 버린다.
+fn cancel(pending: &Pending) -> Step {
+    let mut session = pending.session.clone();
+    if pending.was_paused {
+        if let Some(last) = session.pauses.last_mut() {
+            last.end = None;
+        }
+        let effects = vec![Effect::SessionReopened { paused: true }];
+        return (State::Paused(session), effects);
+    }
+    let effects = vec![Effect::SessionReopened { paused: false }];
+    (State::Running(session), effects)
 }
 
 fn confirm_effects(pending: &Pending, minutes: u32, complete: bool) -> Vec<Effect> {

@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use focus_timer::service::{TimerService, TimerStatus, UiRequest};
 use focus_timer::state_machine::TimerEvent;
 
 use crate::hotkey::HotkeyAction;
 use crate::log::{log, log_event};
-use crate::notify;
-use crate::screen::{timer_tooltip, to_screen, ScreenCommand};
+use crate::notice_throttle::{NoticeThrottle, DEFAULT_WINDOW};
+use crate::notify::{self, ToastKind};
+use crate::screen::{has_resume_button, timer_tooltip, to_screen, ScreenCommand};
 use crate::timer_worker::{TimerWorker, WorkerRequest, WorkerSender};
 use crate::ui::UiHandle;
 use crate::win_events::wake;
@@ -29,6 +31,8 @@ pub struct TimerUi {
     /// 시작 점검(`TimerService::open`)이 돌려준 요청. 화면이 준비된 뒤 첫 `drain`에서 처리한다.
     startup: Vec<UiRequest>,
     stop_ticker: Arc<AtomicBool>,
+    /// 같은 일반 알림이 5초 안에 겹쳐 뜨지 않게 한다. 지속 알림은 거르지 않는다.
+    throttle: NoticeThrottle,
 }
 
 impl TimerUi {
@@ -57,6 +61,7 @@ impl TimerUi {
             status,
             startup,
             stop_ticker,
+            throttle: NoticeThrottle::new(DEFAULT_WINDOW),
         };
         (ui, sender)
     }
@@ -103,11 +108,28 @@ impl TimerUi {
         }
     }
 
+    /// 일반 알림은 같은 문구를 5초에 한 번만 띄운다.
+    /// 지속 알림(기록 실패, 이전 세션 먼저 확인, 자동 일시정지)은 사용자가 꼭 봐야 하는 내용이라 거르지 않는다.
+    fn toast(&mut self, ui: &UiHandle, text: &str, kind: ToastKind) {
+        if matches!(kind, ToastKind::Plain) && !self.throttle.allow(text, Utc::now()) {
+            log_event(format!("같은 알림이 5초 안에 반복되어 건너뜀: {text}"));
+            return;
+        }
+        notify::show_toast(ui, TOAST_TITLE, text, kind);
+    }
+
     fn apply(&mut self, ui: &UiHandle, request: UiRequest) {
+        // [재개] 버튼은 일시정지를 알리는 지속 알림에만 달린다 (다른 지속 알림에서는 할 일이 없다).
+        let resumable = has_resume_button(&request);
         for command in to_screen(request) {
             match command {
                 ScreenCommand::Toast { text, persistent } => {
-                    notify::show_toast(ui, TOAST_TITLE, &text, persistent);
+                    let kind = match (persistent, resumable) {
+                        (false, _) => ToastKind::Plain,
+                        (true, true) => ToastKind::PersistentResumable(self.worker.sender()),
+                        (true, false) => ToastKind::Persistent,
+                    };
+                    self.toast(ui, &text, kind);
                 }
                 ScreenCommand::OpenConfirm(dialog) => ui.open_confirm(dialog),
                 ScreenCommand::FocusConfirm => ui.focus_confirm(),

@@ -124,13 +124,18 @@ impl TimerService {
             return refused;
         }
         let now = self.clock.now();
-        let (next, effects) = transition(&self.state, event, now);
+        let (next, effects) = transition(&self.state, event.clone(), now);
         if let Err(e) = apply(&mut self.store, &effects, now) {
             return vec![record_failed(&e)];
         }
         let changed = next != self.state;
+        let lifecycle = lifecycle_notice(&self.state, &event, &next, now);
         self.state = next;
         let mut ui = ui_requests(&effects);
+        ui.extend(lifecycle.map(|notice| UiRequest::ShowNotice {
+            notice,
+            persistent: false,
+        }));
         if changed {
             ui.push(UiRequest::UpdateStatus(status_of(&self.state)));
         }
@@ -221,6 +226,39 @@ fn state_from_db(store: &Store) -> rusqlite::Result<State> {
         state @ (State::Running(_) | State::Paused(_)) => state,
         State::Idle | State::Confirming(_) | State::Closed { .. } => State::Idle,
     })
+}
+
+/// 시작·일시정지·재개·종료 상태 알림 (Master 요청 B). 전이마다 하나만 낸다.
+/// 1분 미만 종료는 기존 "1분 미만이라 기록하지 않았습니다" 알림 하나뿐이고, 자동 일시정지는 기존 지속 알림을 쓴다.
+/// 종료 취소(`Cancel`)는 같은 세션으로 돌아가는 것이라 알리지 않는다.
+fn lifecycle_notice(
+    prev: &State,
+    event: &TimerEvent,
+    next: &State,
+    now: DateTime<Utc>,
+) -> Option<Notice> {
+    match (prev, event, next) {
+        (State::Idle, TimerEvent::Start(_) | TimerEvent::StopAndStart(_), State::Running(s))
+        | (
+            State::Confirming(_),
+            TimerEvent::Confirm { .. } | TimerEvent::Discard,
+            State::Running(s),
+        ) => Some(Notice::Started {
+            task_title: s.task.title.clone(),
+        }),
+        (State::Running(_), TimerEvent::Pause, State::Paused(s)) => Some(Notice::Paused {
+            task_title: s.task.title.clone(),
+            minutes: u32::try_from(active_seconds(s.started_at, now, &s.pauses) / 60)
+                .unwrap_or(u32::MAX),
+        }),
+        (State::Paused(_), TimerEvent::Resume, State::Running(s)) => Some(Notice::Resumed {
+            task_title: s.task.title.clone(),
+        }),
+        (State::Running(_) | State::Paused(_), _, State::Confirming(p)) => Some(Notice::Stopped {
+            task_title: p.session.task.title.clone(),
+        }),
+        _ => None,
+    }
 }
 
 fn record_failed(e: &rusqlite::Error) -> UiRequest {

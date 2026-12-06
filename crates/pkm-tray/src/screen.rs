@@ -74,6 +74,18 @@ pub fn to_screen(request: UiRequest) -> Vec<ScreenCommand> {
     }
 }
 
+/// 지속 알림에 [재개] 버튼을 달아야 하는지: 일시정지를 알리는 지속 알림만 해당한다.
+/// 다른 지속 알림(기록 실패, 이전 세션 먼저 확인 등)에서는 [재개]가 할 일이 없으므로 달지 않는다.
+pub fn has_resume_button(request: &UiRequest) -> bool {
+    matches!(
+        request,
+        UiRequest::ShowNotice {
+            notice: Notice::AutoPaused { .. } | Notice::StillPaused { .. },
+            persistent: true,
+        }
+    )
+}
+
 fn notice_text(notice: &Notice) -> String {
     match notice {
         Notice::NoActiveSession => "진행 중인 작업 없음".into(),
@@ -82,6 +94,13 @@ fn notice_text(notice: &Notice) -> String {
             format!("{}: 일시정지됨 - {task_title}", pause_reason_text(*reason))
         }
         Notice::StillPaused { task_title } => format!("일시정지 중: {task_title}"),
+        Notice::Started { task_title } => format!("{task_title} 시작"),
+        Notice::Paused {
+            task_title,
+            minutes,
+        } => format!("{task_title} 일시정지 (작업 {minutes}분)"),
+        Notice::Resumed { task_title } => format!("{task_title} 재개"),
+        Notice::Stopped { task_title } => format!("{task_title} 종료 - 기록을 확인해 주세요"),
     }
 }
 

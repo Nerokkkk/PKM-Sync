@@ -1,5 +1,6 @@
 //! 지속(reminder) 토스트와 대체 창. (작업 카드 11 기준 6, TRD 4장 알림 요구사항)
-//! 토스트는 닫거나 버튼을 누를 때까지 남는다(`scenario = reminder`, 버튼 [재개] [확인]).
+//! 토스트는 닫거나 버튼을 누를 때까지 남는다(`scenario = reminder`). 버튼은 [확인]이고,
+//! 일시정지를 알리는 지속 알림에만 [재개]가 더해져 누르면 타이머를 재개한다.
 //! 토스트를 띄울 수 없으면(알림 꺼짐, 집중 모드, 바로가기 없음 등) 같은 내용을 egui 항상 위 창으로 보여 준다.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,10 +11,12 @@ use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
 
 use crate::log::{display_path, log, log_event};
 use crate::shortcut::{self, ComGuard};
+use crate::timer_worker::{WorkerRequest, WorkerSender};
 use crate::toast_policy::{
     next_step, retries_allowed, take_first_run, FailureKind, Step, RETRY_WAIT,
 };
 use crate::ui::{UiHandle, UiRemote};
+use focus_timer::state_machine::TimerEvent;
 
 /// 앱 사용자 모델 ID. 시작 메뉴 바로가기에 같은 값을 넣는다.
 pub const AUMID: &str = "PKMSync.FocusTimer.TraySpike";
@@ -41,18 +44,29 @@ pub fn prepare() {
     }
 }
 
+/// 알림 모양. 버튼이 실제로 하는 일이 있을 때만 버튼을 단다.
+#[derive(Clone)]
+pub enum ToastKind {
+    /// 잠깐 보이는 일반 알림 (버튼 없음).
+    Plain,
+    /// 닫을 때까지 남는 알림. 버튼은 닫기뿐인 [확인].
+    Persistent,
+    /// 일시정지를 알리는 지속 알림. [재개]를 누르면 `Resume`을 보낸다.
+    PersistentResumable(WorkerSender),
+}
+
 /// 알림을 띄운다. 메인 메시지 루프를 막지 않는다.
 /// 첫 시도는 호출한 스레드에서 한 번만 하고, 바로가기를 방금 만들어 다시 시도해야 하면 기다림은 백그라운드 스레드가 맡는다.
 /// 끝내 못 띄우면 대체 창을 UI 채널로 연다.
 pub fn show_reminder(ui: &UiHandle, title: &str, text: &str) {
-    show_toast(ui, title, text, true);
+    show_toast(ui, title, text, ToastKind::Persistent);
 }
 
-/// `persistent`면 닫을 때까지 남는 알림(버튼 포함), 아니면 잠깐 보이는 일반 알림. 나머지는 `show_reminder`와 같다.
-pub fn show_toast(ui: &UiHandle, title: &str, text: &str, persistent: bool) {
+/// `kind`에 따라 일반 알림이나 지속 알림을 띄운다. 나머지는 `show_reminder`와 같다.
+pub fn show_toast(ui: &UiHandle, title: &str, text: &str, kind: ToastKind) {
     // 첫 시도에서 표시를 내려, 이후 알림은 재시도 없이 바로 판단한다.
     let retries = retries_allowed(take_first_run(&SHORTCUT_NEW));
-    match try_toast(title, text, persistent) {
+    match try_toast(title, text, &kind) {
         Ok(()) => log_event(format!("토스트 표시: {title}")),
         Err(failure) => {
             if next_step(failure.kind(), 0, retries) == Step::Retry {
@@ -62,7 +76,7 @@ pub fn show_toast(ui: &UiHandle, title: &str, text: &str, persistent: bool) {
                     text.to_string(),
                     failure,
                     retries,
-                    persistent,
+                    kind,
                 );
             } else {
                 fall_back(&ui.remote(), title, text, &failure.reason);
@@ -78,11 +92,11 @@ fn spawn_retry(
     text: String,
     first: ToastError,
     retries: u32,
-    persistent: bool,
+    kind: ToastKind,
 ) {
     let spawned = std::thread::Builder::new()
         .name("toast-retry".into())
-        .spawn(move || retry_loop(&ui, &title, &text, first, retries, persistent));
+        .spawn(move || retry_loop(&ui, &title, &text, first, retries, &kind));
     if let Err(e) = spawned {
         log(format!("토스트 재시도 스레드 시작 실패: {e}"));
     }
@@ -94,7 +108,7 @@ fn retry_loop(
     text: &str,
     first: ToastError,
     retries: u32,
-    persistent: bool,
+    kind: &ToastKind,
 ) {
     // 이 스레드에서 토스트(WinRT)를 부르려면 COM 초기화가 필요하다.
     let _com = ComGuard::init_multithreaded();
@@ -108,7 +122,7 @@ fn retry_loop(
             failure.reason
         ));
         std::thread::sleep(RETRY_WAIT);
-        match try_toast(title, text, persistent) {
+        match try_toast(title, text, kind) {
             Ok(()) => {
                 log_event(format!("토스트 표시(재시도 {done}번째): {title}"));
                 return;
@@ -141,7 +155,7 @@ impl ToastError {
     }
 }
 
-fn try_toast(title: &str, text: &str, persistent: bool) -> Result<(), ToastError> {
+fn try_toast(title: &str, text: &str, kind: &ToastKind) -> Result<(), ToastError> {
     // 설정을 읽지 못하는 경우(처음 등록되는 앱 등)에는 일단 표시를 시도하고, 표시가 실패하면 대체 창을 쓴다.
     match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
         .and_then(|notifier| notifier.Setting())
@@ -158,18 +172,35 @@ fn try_toast(title: &str, text: &str, persistent: bool) -> Result<(), ToastError
     }
     let mut toast = Toast::new(AUMID);
     toast = toast.title(title).text1(text);
-    if persistent {
-        toast = toast
-            .scenario(Scenario::Reminder)
-            .add_button("재개", "resume")
-            .add_button("확인", "ok");
-    }
+    let resumer = match kind {
+        ToastKind::Plain => None,
+        ToastKind::Persistent => {
+            toast = toast.scenario(Scenario::Reminder).add_button("확인", "ok");
+            None
+        }
+        ToastKind::PersistentResumable(sender) => {
+            toast = toast
+                .scenario(Scenario::Reminder)
+                .add_button("재개", "resume")
+                .add_button("확인", "ok");
+            Some(sender.clone())
+        }
+    };
     toast
-        .on_activated(|action| {
+        .on_activated(move |action| {
             log(format!(
                 "토스트 버튼: {}",
                 action.as_deref().unwrap_or("(본문 클릭)")
             ));
+            // [재개]만 할 일이 있다. [확인]은 알림을 닫을 뿐이다.
+            if let (Some(sender), Some("resume")) = (&resumer, action.as_deref()) {
+                if sender
+                    .send(WorkerRequest::Event(TimerEvent::Resume))
+                    .is_err()
+                {
+                    log("타이머 워커가 이미 끝나 재개하지 못했습니다");
+                }
+            }
             Ok(())
         })
         .on_dismissed(|reason| {

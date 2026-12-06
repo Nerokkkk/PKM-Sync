@@ -12,6 +12,7 @@ use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::duration_calc::{to_minutes, Pause};
+use crate::persist_reopen::reopen_session;
 use crate::state_machine::{Effect, OutboxItem, PauseReason, Pending, Session, State};
 
 fn time_text(t: DateTime<Utc>) -> String {
@@ -147,6 +148,11 @@ fn apply_effect(
         }
         Effect::SessionEnded { .. } | Effect::AutoClosed { .. } | Effect::AutoDiscarded { .. } => {
             apply_end(tx, targets.running(tx)?, effect)
+        }
+        Effect::SessionReopened { paused } => {
+            let sid = targets.confirming(tx)?;
+            targets.running = Some(sid);
+            reopen_session(tx, sid, *paused, now)
         }
         Effect::Confirmed { .. } | Effect::Discarded | Effect::EnqueueOutbox(_) => {
             apply_confirmation(tx, targets.confirming(tx)?, effect, now)
@@ -353,6 +359,8 @@ pub fn load_state(store: &Store) -> rusqlite::Result<State> {
             active_seconds,
             minutes: to_minutes(active_seconds),
             next: None,
+            // 저장하지 않는다. DB에서 읽은 확인 대기 세션은 [취소] 대상이 아니라 복구 대상이다.
+            was_paused: false,
         })
     } else {
         State::Closed { session, ended_at }

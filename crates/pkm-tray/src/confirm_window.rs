@@ -1,6 +1,6 @@
 //! 기록 확인 팝업과 "다른 할 일 시작" 질문 창 (egui). (작업 카드 14 기준 4·5)
 //! 문구·분 검증·누른 버튼이 보낼 이벤트는 `ConfirmDialog`, `SwitchQuestion`(순수 로직)이 정하고, 여기서는 그리고 워커에 보내기만 한다.
-//! 확인 팝업은 버튼으로만 닫힌다(창 닫기 버튼은 무시): 기록 확인을 건너뛰고 닫히면 세션이 확인 대기 상태로 남기 때문이다.
+//! 확인 팝업은 버튼(Enter, Esc 포함)으로만 닫힌다(창 닫기 버튼은 무시): 기록 확인을 건너뛰고 닫히면 세션이 확인 대기 상태로 남기 때문이다.
 
 use eframe::egui::{self, Key, Modifiers, ViewportBuilder, ViewportCommand, ViewportId};
 
@@ -37,6 +37,7 @@ pub fn show_confirm(
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
         }
         let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading(dialog.question());
             ui.add_space(8.0);
@@ -49,6 +50,10 @@ pub fn show_confirm(
                 .inner;
             if enter && event.is_none() && !busy {
                 event = record_event(dialog, error);
+            }
+            // Esc는 [취소]와 같다: 종료를 취소하고 같은 세션으로 돌아간다.
+            if esc && event.is_none() && !busy {
+                event = Some(dialog.cancel());
             }
             if let Some(event) = event {
                 let _ = worker.send(WorkerRequest::Event(event));
@@ -78,7 +83,7 @@ fn draw_edit(ui: &mut egui::Ui, dialog: &mut ConfirmDialog, error: &mut Option<S
     }
 }
 
-/// [기록] [수정] [버리기]. 누른 버튼이 보낼 이벤트를 돌려준다.
+/// [기록] [수정] [버리기] [취소]. 누른 버튼이 보낼 이벤트를 돌려준다.
 /// [기록]은 Enter와 같은 경로라 수정한 분을 쓰고, 잘못된 입력이면 안내만 남기고 아무것도 보내지 않는다.
 fn draw_buttons(
     ui: &mut egui::Ui,
@@ -95,6 +100,9 @@ fn draw_buttons(
         }
         if ui.button("버리기").clicked() {
             event = Some(dialog.discard());
+        }
+        if ui.button("취소").clicked() {
+            event = Some(dialog.cancel());
         }
     });
     event
