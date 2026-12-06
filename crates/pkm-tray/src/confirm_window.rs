@@ -1,0 +1,139 @@
+//! 기록 확인 팝업과 "다른 할 일 시작" 질문 창 (egui). (작업 카드 14 기준 4·5)
+//! 문구·분 검증·누른 버튼이 보낼 이벤트는 `ConfirmDialog`, `SwitchQuestion`(순수 로직)이 정하고, 여기서는 그리고 워커에 보내기만 한다.
+//! 두 창은 버튼으로만 닫힌다(창 닫기 버튼은 무시): 기록 확인을 건너뛰고 닫히면 세션이 확인 대기 상태로 남기 때문이다.
+
+use eframe::egui::{self, Key, Modifiers, ViewportBuilder, ViewportCommand, ViewportId};
+
+use focus_timer::state_machine::TimerEvent;
+
+use crate::confirm_state::ConfirmDialog;
+use crate::screen::SwitchQuestion;
+use crate::timer_worker::{WorkerRequest, WorkerSender};
+
+/// 기록 확인 팝업을 그린다. 닫아야 하면 true.
+/// `error`는 분 입력이 잘못됐을 때 보여 줄 안내이고, 팝업은 그대로 남는다.
+pub fn show_confirm(
+    ctx: &egui::Context,
+    dialog: &mut ConfirmDialog,
+    error: &mut Option<String>,
+    focus: bool,
+    worker: &WorkerSender,
+) -> bool {
+    let id = ViewportId::from_hash_of("confirm");
+    let builder = ViewportBuilder::default()
+        .with_title("기록 확인")
+        .with_inner_size([440.0, 230.0])
+        .with_always_on_top();
+    let mut done = false;
+    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        if focus {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+        }
+        // 창 닫기 버튼은 무시한다.
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading(dialog.question());
+            ui.add_space(8.0);
+            let label = dialog.complete_label();
+            ui.checkbox(&mut dialog.complete, label);
+            draw_edit(ui, dialog, error);
+            ui.add_space(8.0);
+            let mut event = draw_buttons(ui, dialog);
+            if enter && event.is_none() {
+                event = enter_event(dialog, error);
+            }
+            if let Some(event) = event {
+                let _ = worker.send(WorkerRequest::Event(event));
+                done = true;
+            }
+        });
+    });
+    done
+}
+
+/// [수정]을 눌렀으면 분 입력칸과 오류 안내를 그린다.
+fn draw_edit(ui: &mut egui::Ui, dialog: &mut ConfirmDialog, error: &mut Option<String>) {
+    if let Some(text) = dialog.edit.as_mut() {
+        ui.horizontal(|ui| {
+            ui.label("기록할 분:");
+            let edit = ui.add(egui::TextEdit::singleline(text).desired_width(80.0));
+            if edit.changed() {
+                *error = None;
+            }
+            if !edit.has_focus() && error.is_none() {
+                edit.request_focus();
+            }
+        });
+    }
+    if let Some(message) = error.as_ref() {
+        ui.colored_label(ui.visuals().error_fg_color, message);
+    }
+}
+
+/// [기록] [수정] [버리기]. 누른 버튼이 보낼 이벤트를 돌려준다.
+fn draw_buttons(ui: &mut egui::Ui, dialog: &mut ConfirmDialog) -> Option<TimerEvent> {
+    let mut event = None;
+    ui.horizontal(|ui| {
+        if ui.button("기록").clicked() {
+            event = Some(dialog.record());
+        }
+        if ui.button("수정").clicked() {
+            dialog.start_edit();
+        }
+        if ui.button("버리기").clicked() {
+            event = Some(dialog.discard());
+        }
+    });
+    event
+}
+
+/// Enter: 수정 중이면 입력한 분으로, 아니면 [기록]. 잘못된 입력이면 안내만 남긴다.
+fn enter_event(dialog: &ConfirmDialog, error: &mut Option<String>) -> Option<TimerEvent> {
+    match dialog.enter() {
+        Ok(event) => Some(event),
+        Err(e) => {
+            *error = Some(e.to_string());
+            None
+        }
+    }
+}
+
+/// "현재 작업을 종료하고 [새 할 일]을 시작할까요?" 창을 그린다. 닫아야 하면 true.
+/// [예]면 `StopAndStart`를 보내고, [아니오]·Esc·창 닫기는 아무것도 보내지 않는다.
+pub fn show_switch(ctx: &egui::Context, question: &SwitchQuestion, worker: &WorkerSender) -> bool {
+    let id = ViewportId::from_hash_of("switch");
+    let builder = ViewportBuilder::default()
+        .with_title("다른 할 일 시작")
+        .with_inner_size([420.0, 150.0])
+        .with_always_on_top();
+    let mut answer: Option<bool> = None;
+    ctx.show_viewport_immediate(id, builder, |ui, _class| {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            answer = Some(false);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            answer = Some(false);
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.label(question.text());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("예").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("아니오").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    });
+    let Some(yes) = answer else { return false };
+    if let Some(event) = question.answer(yes) {
+        let _ = worker.send(WorkerRequest::Event(event));
+    }
+    true
+}

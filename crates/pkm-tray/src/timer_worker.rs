@@ -1,7 +1,9 @@
 //! 타이머 워커: `TimerService`를 워커 스레드 하나에서만 돌리고, 다른 스레드는 명령 채널로만 요청한다.
 //! (작업 카드 14 기준 6·7, SDD 3장) 윈도우와 무관한 순수 로직이다.
 
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -17,6 +19,9 @@ pub enum WorkerRequest {
     Quit,
 }
 
+/// 작업 시간을 다시 계산하는 간격.
+const ELAPSED_TICK: Duration = Duration::from_millis(500);
+
 /// 워커가 이미 끝나 요청을 받을 수 없음.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerGone;
@@ -24,49 +29,97 @@ pub struct WorkerGone;
 /// 여러 스레드(메인·UI)가 복제해 쓰는 요청 보내기 손잡이.
 #[derive(Clone)]
 pub struct WorkerSender {
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     tx: Sender<WorkerRequest>,
 }
 
 impl WorkerSender {
-    pub fn send(&self, _request: WorkerRequest) -> Result<(), WorkerGone> {
-        todo!("구현: 개발자")
+    pub fn send(&self, request: WorkerRequest) -> Result<(), WorkerGone> {
+        self.tx.send(request).map_err(|_| WorkerGone)
     }
 }
 
 /// 워커 스레드와 그 결과(UI 요청) 받는 쪽.
 pub struct TimerWorker {
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     tx: Sender<WorkerRequest>,
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     ui_rx: Receiver<UiRequest>,
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     join: Option<JoinHandle<()>>,
+    /// 워커가 1초마다 갱신하는 작업 시간(초). 툴팁이 읽는다.
+    elapsed: Arc<AtomicI64>,
 }
 
 impl TimerWorker {
     /// 서비스를 워커 스레드로 옮겨 돌린다. 요청은 받은 순서대로 처리하고, 돌려받은 UI 요청을 순서대로 내보낸다.
-    pub fn spawn(_service: TimerService) -> Self {
-        todo!("구현: 개발자")
+    /// 서비스는 이 스레드에서만 쓰인다.
+    pub fn spawn(service: TimerService) -> Self {
+        Self::spawn_with_notify(service, || {})
+    }
+
+    /// `spawn`과 같고, UI 요청을 내보낼 때마다 `notify`를 부른다(받는 쪽 메시지 루프를 깨우는 용도).
+    pub fn spawn_with_notify(
+        mut service: TimerService,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = channel::<WorkerRequest>();
+        let (ui_tx, ui_rx) = channel();
+        let elapsed = Arc::new(AtomicI64::new(service.elapsed_seconds()));
+        let shared = elapsed.clone();
+        let join = std::thread::spawn(move || loop {
+            match rx.recv_timeout(ELAPSED_TICK) {
+                Ok(WorkerRequest::Event(event)) => {
+                    let requests = service.handle(event);
+                    shared.store(service.elapsed_seconds(), Ordering::SeqCst);
+                    let any = !requests.is_empty();
+                    for ui in requests {
+                        // 받는 쪽이 사라졌으면 더 보낼 곳이 없다.
+                        if ui_tx.send(ui).is_err() {
+                            return;
+                        }
+                    }
+                    if any {
+                        notify();
+                    }
+                }
+                Ok(WorkerRequest::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    shared.store(service.elapsed_seconds(), Ordering::SeqCst);
+                }
+            }
+        });
+        Self {
+            tx,
+            ui_rx,
+            join: Some(join),
+            elapsed,
+        }
+    }
+
+    /// 지금까지의 작업 시간(초). 워커가 최대 1초 간격으로 갱신한다.
+    pub fn elapsed_seconds(&self) -> i64 {
+        self.elapsed.load(Ordering::SeqCst)
     }
 
     /// 요청 보내기 손잡이 (복제해 여러 스레드에 나눠 준다).
     pub fn sender(&self) -> WorkerSender {
-        todo!("구현: 개발자")
+        WorkerSender {
+            tx: self.tx.clone(),
+        }
     }
 
     /// 지금 도착한 UI 요청 하나 (없으면 None, 기다리지 않음).
     pub fn try_recv(&self) -> Option<UiRequest> {
-        todo!("구현: 개발자")
+        self.ui_rx.try_recv().ok()
     }
 
     /// UI 요청 하나를 `timeout`까지 기다린다.
-    pub fn recv_timeout(&self, _timeout: Duration) -> Option<UiRequest> {
-        todo!("구현: 개발자")
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<UiRequest> {
+        self.ui_rx.recv_timeout(timeout).ok()
     }
 
     /// 워커를 끝내고 스레드가 끝날 때까지 기다린다.
-    pub fn quit(self) {
-        todo!("구현: 개발자")
+    pub fn quit(mut self) {
+        let _ = self.tx.send(WorkerRequest::Quit);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }

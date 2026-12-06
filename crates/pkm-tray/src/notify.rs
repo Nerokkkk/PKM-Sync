@@ -45,9 +45,14 @@ pub fn prepare() {
 /// 첫 시도는 호출한 스레드에서 한 번만 하고, 바로가기를 방금 만들어 다시 시도해야 하면 기다림은 백그라운드 스레드가 맡는다.
 /// 끝내 못 띄우면 대체 창을 UI 채널로 연다.
 pub fn show_reminder(ui: &UiHandle, title: &str, text: &str) {
+    show_toast(ui, title, text, true);
+}
+
+/// `persistent`면 닫을 때까지 남는 알림(버튼 포함), 아니면 잠깐 보이는 일반 알림. 나머지는 `show_reminder`와 같다.
+pub fn show_toast(ui: &UiHandle, title: &str, text: &str, persistent: bool) {
     // 첫 시도에서 표시를 내려, 이후 알림은 재시도 없이 바로 판단한다.
     let retries = retries_allowed(take_first_run(&SHORTCUT_NEW));
-    match try_toast(title, text) {
+    match try_toast(title, text, persistent) {
         Ok(()) => log_event(format!("토스트 표시: {title}")),
         Err(failure) => {
             if next_step(failure.kind(), 0, retries) == Step::Retry {
@@ -57,6 +62,7 @@ pub fn show_reminder(ui: &UiHandle, title: &str, text: &str) {
                     text.to_string(),
                     failure,
                     retries,
+                    persistent,
                 );
             } else {
                 fall_back(&ui.remote(), title, text, &failure.reason);
@@ -66,16 +72,30 @@ pub fn show_reminder(ui: &UiHandle, title: &str, text: &str) {
 }
 
 /// 다시 시도할 때마다 기다리는 백그라운드 스레드를 시작한다.
-fn spawn_retry(ui: UiRemote, title: String, text: String, first: ToastError, retries: u32) {
+fn spawn_retry(
+    ui: UiRemote,
+    title: String,
+    text: String,
+    first: ToastError,
+    retries: u32,
+    persistent: bool,
+) {
     let spawned = std::thread::Builder::new()
         .name("toast-retry".into())
-        .spawn(move || retry_loop(&ui, &title, &text, first, retries));
+        .spawn(move || retry_loop(&ui, &title, &text, first, retries, persistent));
     if let Err(e) = spawned {
         log(format!("토스트 재시도 스레드 시작 실패: {e}"));
     }
 }
 
-fn retry_loop(ui: &UiRemote, title: &str, text: &str, first: ToastError, retries: u32) {
+fn retry_loop(
+    ui: &UiRemote,
+    title: &str,
+    text: &str,
+    first: ToastError,
+    retries: u32,
+    persistent: bool,
+) {
     // 이 스레드에서 토스트(WinRT)를 부르려면 COM 초기화가 필요하다.
     let _com = ComGuard::init_multithreaded();
     let mut failure = first;
@@ -88,7 +108,7 @@ fn retry_loop(ui: &UiRemote, title: &str, text: &str, first: ToastError, retries
             failure.reason
         ));
         std::thread::sleep(RETRY_WAIT);
-        match try_toast(title, text) {
+        match try_toast(title, text, persistent) {
             Ok(()) => {
                 log_event(format!("토스트 표시(재시도 {done}번째): {title}"));
                 return;
@@ -121,7 +141,7 @@ impl ToastError {
     }
 }
 
-fn try_toast(title: &str, text: &str) -> Result<(), ToastError> {
+fn try_toast(title: &str, text: &str, persistent: bool) -> Result<(), ToastError> {
     // 설정을 읽지 못하는 경우(처음 등록되는 앱 등)에는 일단 표시를 시도하고, 표시가 실패하면 대체 창을 쓴다.
     match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
         .and_then(|notifier| notifier.Setting())
@@ -136,12 +156,15 @@ fn try_toast(title: &str, text: &str) -> Result<(), ToastError> {
         // windows 오류는 HRESULT(0x...)를 함께 보여 준다.
         Err(e) => log(format!("알림 설정 확인 실패, 표시를 시도합니다: {e}")),
     }
-    Toast::new(AUMID)
-        .title(title)
-        .text1(text)
-        .scenario(Scenario::Reminder)
-        .add_button("재개", "resume")
-        .add_button("확인", "ok")
+    let mut toast = Toast::new(AUMID);
+    toast = toast.title(title).text1(text);
+    if persistent {
+        toast = toast
+            .scenario(Scenario::Reminder)
+            .add_button("재개", "resume")
+            .add_button("확인", "ok");
+    }
+    toast
         .on_activated(|action| {
             log(format!(
                 "토스트 버튼: {}",

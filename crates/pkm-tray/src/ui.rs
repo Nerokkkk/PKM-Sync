@@ -1,4 +1,4 @@
-//! egui 창: 빈 선택 팝업과 토스트 대체 창. (작업 카드 11 기준 6, TRD 12장 "egui와 트레이 이벤트 루프 통합")
+//! egui 창: 선택 팝업, 기록 확인 팝업, 다른 할 일 질문, 토큰 입력 창, 토스트 대체 창. (작업 카드 11 기준 6, 카드 14, TRD 12장 "egui와 트레이 이벤트 루프 통합")
 //!
 //! 통합 방식: **별도 UI 스레드**. winit은 프로세스에서 이벤트 루프를 한 번만 만들 수 있으므로(`RecreationAttempt`),
 //! UI 스레드에서 `eframe`을 한 번만 돌리고 루트 창은 계속 숨겨 둔다. 선택 팝업과 대체 창은 그 안의 자식 창(viewport)이며,
@@ -13,7 +13,14 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
+use focus_timer::task_cache::TaskCache;
+
+use crate::confirm_state::ConfirmDialog;
+use crate::confirm_window::{show_confirm, show_switch};
 use crate::log::{log, log_event};
+use crate::picker_window::{PickerOutcome, PickerWindow};
+use crate::screen::SwitchQuestion;
+use crate::timer_worker::{WorkerRequest, WorkerSender};
 use crate::token_window::TokenWindow;
 use crate::ui_state::{Applied, UiCommand, UiState};
 
@@ -68,6 +75,21 @@ impl UiHandle {
         self.send(UiCommand::OpenPicker);
     }
 
+    /// 기록 확인 팝업을 연다.
+    pub fn open_confirm(&self, dialog: ConfirmDialog) {
+        self.send(UiCommand::OpenConfirm(dialog));
+    }
+
+    /// 떠 있는 기록 확인 팝업을 앞으로 가져온다.
+    pub fn focus_confirm(&self) {
+        self.send(UiCommand::FocusConfirm);
+    }
+
+    /// "현재 작업을 종료하고 [새 할 일]을 시작할까요?" 질문 창을 연다.
+    pub fn ask_switch(&self, question: SwitchQuestion) {
+        self.send(UiCommand::AskSwitch(question));
+    }
+
     /// Todoist 토큰 입력 창을 연다. 이미 열려 있으면 앞으로 가져온다.
     pub fn open_token_settings(&self) {
         self.send(UiCommand::OpenTokenSettings);
@@ -97,19 +119,24 @@ impl Drop for UiHandle {
     }
 }
 
-/// UI 스레드를 시작한다.
-pub fn spawn() -> UiHandle {
+/// UI 스레드를 시작한다. `cache`는 선택 팝업과 토큰 창이, `worker`는 팝업들의 선택 결과를 타이머로 보내는 데 쓴다.
+pub fn spawn(cache: Arc<TaskCache>, worker: WorkerSender) -> UiHandle {
     let (tx, rx) = channel();
     let ctx_slot = Arc::new(Mutex::new(None));
     let slot = ctx_slot.clone();
-    let thread = std::thread::spawn(move || run(rx, slot));
+    let thread = std::thread::spawn(move || run(rx, slot, cache, worker));
     UiHandle {
         remote: UiRemote { tx, ctx: ctx_slot },
         thread: Some(thread),
     }
 }
 
-fn run(rx: Receiver<UiCommand>, ctx_slot: Arc<Mutex<Option<egui::Context>>>) {
+fn run(
+    rx: Receiver<UiCommand>,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+    cache: Arc<TaskCache>,
+    worker: WorkerSender,
+) {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_visible(false)
@@ -132,7 +159,7 @@ fn run(rx: Receiver<UiCommand>, ctx_slot: Arc<Mutex<Option<egui::Context>>>) {
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             cc.egui_ctx.request_repaint();
-            Ok(Box::new(UiApp::new(rx)))
+            Ok(Box::new(UiApp::new(rx, cache, worker)))
         }),
     );
     if let Err(e) = result {
@@ -146,16 +173,25 @@ const HIDE_ROOT_FRAMES: u8 = 3;
 struct UiApp {
     rx: Receiver<UiCommand>,
     state: UiState,
+    cache: Arc<TaskCache>,
+    worker: WorkerSender,
+    picker: Option<PickerWindow>,
     token: Option<TokenWindow>,
+    /// 기록 확인 팝업의 분 입력 오류 안내.
+    confirm_error: Option<String>,
     hide_root_frames: u8,
 }
 
 impl UiApp {
-    fn new(rx: Receiver<UiCommand>) -> Self {
+    fn new(rx: Receiver<UiCommand>, cache: Arc<TaskCache>, worker: WorkerSender) -> Self {
         Self {
             rx,
             state: UiState::default(),
+            cache,
+            worker,
+            picker: None,
             token: None,
+            confirm_error: None,
             hide_root_frames: 0,
         }
     }
@@ -163,7 +199,17 @@ impl UiApp {
     fn handle_commands(&mut self, ctx: &egui::Context) {
         for applied in self.state.apply_pending(&self.rx) {
             match applied {
-                Applied::PickerOpened | Applied::PickerFocused => log_event("선택 팝업 열기"),
+                Applied::PickerOpened => {
+                    log_event("선택 팝업 열기");
+                    self.picker = Some(PickerWindow::open(self.cache.clone(), ctx));
+                }
+                Applied::PickerFocused => log_event("선택 팝업 열기"),
+                Applied::ConfirmOpened => {
+                    self.confirm_error = None;
+                    log_event("기록 확인 팝업 열기");
+                }
+                Applied::ConfirmFocused => log("기록 확인 팝업을 앞으로"),
+                Applied::SwitchAsked => log("다른 할 일 시작 질문"),
                 Applied::TokenSettingsOpened | Applied::TokenSettingsFocused => {
                     log_event("토큰 설정 창 열기")
                 }
@@ -197,9 +243,9 @@ impl eframe::App for UiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self.state.picker_open {
-            self.show_picker(&ctx);
-        }
+        self.show_picker(&ctx);
+        self.show_confirm(&ctx);
+        self.show_switch(&ctx);
         self.show_token_settings(&ctx);
         self.show_fallbacks(&ctx);
     }
@@ -207,32 +253,51 @@ impl eframe::App for UiApp {
 
 impl UiApp {
     fn show_picker(&mut self, ctx: &egui::Context) {
-        let id = ViewportId::from_hash_of("picker");
-        let builder = ViewportBuilder::default()
-            .with_title("할 일 선택")
-            .with_inner_size([420.0, 320.0]);
+        if !self.state.picker_open {
+            self.picker = None;
+            return;
+        }
         let focus = std::mem::take(&mut self.state.focus_picker);
-        let mut close = false;
-        ctx.show_viewport_immediate(id, builder, |ui, _class| {
-            if focus {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Focus);
+        let Some(window) = self.picker.as_mut() else {
+            return;
+        };
+        match window.show(ctx, focus) {
+            PickerOutcome::Keep => {}
+            PickerOutcome::Close => self.close_picker(),
+            PickerOutcome::Start(task) => {
+                log_event("선택 팝업: 고른 할 일로 시작 요청");
+                let _ = self.worker.send(WorkerRequest::Event(
+                    focus_timer::state_machine::TimerEvent::Start(task),
+                ));
+                self.close_picker();
             }
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.heading("할 일 선택");
-                ui.label("빈 선택 팝업입니다. 한글이 깨지지 않고 보이는지 확인합니다.");
-                ui.add_space(12.0);
-                if ui.button("닫기").clicked() {
-                    close = true;
-                }
-            });
-            let ctx = ui.ctx();
-            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            }
-        });
-        if close {
-            self.state.close_picker();
-            log("선택 팝업 닫기");
+        }
+    }
+
+    fn close_picker(&mut self) {
+        self.state.close_picker();
+        self.picker = None;
+        log("선택 팝업 닫기");
+    }
+
+    fn show_confirm(&mut self, ctx: &egui::Context) {
+        let focus = std::mem::take(&mut self.state.focus_confirm);
+        let Some(dialog) = self.state.confirm.as_mut() else {
+            return;
+        };
+        if show_confirm(ctx, dialog, &mut self.confirm_error, focus, &self.worker) {
+            self.state.close_confirm();
+            self.confirm_error = None;
+            log("기록 확인 팝업 닫기");
+        }
+    }
+
+    fn show_switch(&mut self, ctx: &egui::Context) {
+        let Some(question) = self.state.switch.as_ref() else {
+            return;
+        };
+        if show_switch(ctx, question, &self.worker) {
+            self.state.close_switch();
         }
     }
 
@@ -242,7 +307,9 @@ impl UiApp {
             return;
         }
         let focus = std::mem::take(&mut self.state.focus_token);
-        let window = self.token.get_or_insert_with(TokenWindow::new);
+        let window = self
+            .token
+            .get_or_insert_with(|| TokenWindow::new(self.cache.clone()));
         if window.show(ctx, focus) {
             self.state.close_token();
             self.token = None;

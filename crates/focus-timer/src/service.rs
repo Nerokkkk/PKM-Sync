@@ -9,6 +9,7 @@ use pkm_core::clock::Clock;
 use pkm_core::source::Task;
 use pkm_core::store::Store;
 
+use crate::duration_calc::active_seconds;
 use crate::persist::{apply, heartbeat, load_state};
 use crate::recovery::{
     self, recover_on_startup, start_gate, DiscardedSession, RecoveredSession, StartGate,
@@ -88,6 +89,23 @@ impl TimerService {
     /// 지금 상태.
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// 지금 상태 요약 (툴팁·아이콘용).
+    pub fn status(&self) -> TimerStatus {
+        status_of(&self.state)
+    }
+
+    /// 지금까지의 작업 시간(초, 일시정지를 뺀 값). 진행 중·일시정지는 시계의 지금까지,
+    /// 확인 팝업 중에는 종료 때 계산한 값이다. 그 밖에는 0이다.
+    pub fn elapsed_seconds(&self) -> i64 {
+        match &self.state {
+            State::Running(s) | State::Paused(s) => {
+                active_seconds(s.started_at, self.clock.now(), &s.pauses)
+            }
+            State::Confirming(p) => p.active_seconds,
+            State::Idle | State::Closed { .. } => 0,
+        }
     }
 
     /// 저장소 (테스트·조회용).

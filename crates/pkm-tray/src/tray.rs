@@ -24,8 +24,8 @@ pub struct Tray {
     log_id: MenuId,
     token_id: MenuId,
     quit_id: MenuId,
-    /// 마지막으로 툴팁에 반영한 이벤트 번호.
-    shown_seq: u64,
+    /// 마지막으로 툴팁에 반영한 문구.
+    shown_text: String,
 }
 
 /// 트레이 아이콘을 만든다. 메시지 루프가 도는 스레드에서 불러야 한다.
@@ -58,7 +58,7 @@ pub fn create() -> Result<Tray, String> {
         log_id: open_log.id().clone(),
         token_id: token.id().clone(),
         quit_id: quit.id().clone(),
-        shown_seq: 0,
+        shown_text: BASE_TOOLTIP.to_string(),
     })
 }
 
@@ -84,17 +84,23 @@ impl Tray {
 }
 
 impl Tray {
-    /// 새 이벤트가 있으면 툴팁의 "마지막 이벤트"를 갱신한다. 트레이를 만든 스레드에서 부른다.
-    pub fn refresh_tooltip(&mut self) {
-        let (seq, last) = crate::log::last_event();
-        if seq == self.shown_seq {
+    /// 툴팁을 갱신한다. 타이머가 돌고 있으면(`timer`) 그 문구를, 아니면 "마지막 이벤트"를 보여 준다.
+    /// 문구가 바뀌었을 때만 윈도우에 다시 쓴다. 트레이를 만든 스레드에서 부른다.
+    pub fn refresh_tooltip(&mut self, timer: Option<&str>) {
+        let text = match timer {
+            Some(text) => text.to_string(),
+            None => {
+                let (_, last) = crate::log::last_event();
+                build_tooltip(last.as_ref().map(|(m, t)| (m.as_str(), t.as_str())))
+            }
+        };
+        if text == self.shown_text {
             return;
         }
-        self.shown_seq = seq;
-        let text = build_tooltip(last.as_ref().map(|(m, t)| (m.as_str(), t.as_str())));
-        if let Err(e) = self.icon.set_tooltip(Some(text)) {
+        if let Err(e) = self.icon.set_tooltip(Some(text.clone())) {
             crate::log::log(format!("툴팁 갱신 실패: {e}"));
         }
+        self.shown_text = text;
     }
 }
 

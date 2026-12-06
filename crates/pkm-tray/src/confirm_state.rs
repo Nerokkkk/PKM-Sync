@@ -16,8 +16,15 @@ pub enum MinutesError {
 }
 
 impl fmt::Display for MinutesError {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("구현: 개발자")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("분을 입력해 주세요."),
+            Self::NotNumber => f.write_str("분은 1 이상의 정수로 입력해 주세요."),
+            Self::OutOfRange => write!(
+                f,
+                "분은 1분 이상 {MAX_MINUTES}분(하루) 이하로 입력해 주세요."
+            ),
+        }
     }
 }
 
@@ -45,36 +52,64 @@ impl ConfirmDialog {
 
     /// "[할 일] 실제 작업시간 N분을 기록할까요?"
     pub fn question(&self) -> String {
-        todo!("구현: 개발자")
+        format!(
+            "{}: 실제 작업시간 {}분을 기록할까요?",
+            self.request.task.title, self.request.minutes
+        )
     }
 
     /// 완료 체크박스 문구.
     pub fn complete_label(&self) -> &'static str {
-        todo!("구현: 개발자")
+        if self.request.is_recurring {
+            "이번 회차 완료"
+        } else {
+            "Todoist 할 일도 완료 처리"
+        }
     }
 
     /// [기록]: 계산값으로 확정.
     pub fn record(&self) -> TimerEvent {
-        todo!("구현: 개발자")
+        self.confirm(self.request.minutes)
     }
 
     /// [버리기].
     pub fn discard(&self) -> TimerEvent {
-        todo!("구현: 개발자")
+        TimerEvent::Discard
     }
 
     /// [수정]: 계산값이 미리 채워진 분 입력칸을 연다.
     pub fn start_edit(&mut self) {
-        todo!("구현: 개발자")
+        self.edit = Some(self.request.minutes.to_string());
     }
 
     /// Enter: 수정 중이면 입력한 분으로, 아니면 [기록]과 같다. 입력이 잘못되면 오류(팝업은 그대로).
     pub fn enter(&self) -> Result<TimerEvent, MinutesError> {
-        todo!("구현: 개발자")
+        match &self.edit {
+            Some(text) => parse_minutes(text).map(|minutes| self.confirm(minutes)),
+            None => Ok(self.record()),
+        }
+    }
+
+    fn confirm(&self, minutes: u32) -> TimerEvent {
+        TimerEvent::Confirm {
+            minutes,
+            complete: self.complete,
+        }
     }
 }
 
 /// 분 입력칸의 글자를 검사한다. 앞뒤 공백은 무시한다.
-pub fn parse_minutes(_text: &str) -> Result<u32, MinutesError> {
-    todo!("구현: 개발자")
+pub fn parse_minutes(text: &str) -> Result<u32, MinutesError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(MinutesError::Empty);
+    }
+    if !text.chars().all(|c| c.is_ascii_digit()) {
+        return Err(MinutesError::NotNumber);
+    }
+    // 숫자만 있으므로 실패는 너무 큰 값뿐이다.
+    match text.parse::<u32>() {
+        Ok(minutes) if (1..=MAX_MINUTES).contains(&minutes) => Ok(minutes),
+        _ => Err(MinutesError::OutOfRange),
+    }
 }

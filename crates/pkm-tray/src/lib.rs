@@ -15,15 +15,21 @@ pub mod ui_state;
 #[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
+pub mod confirm_window;
+#[cfg(windows)]
 pub mod hotkeys;
 #[cfg(windows)]
 pub mod log;
 #[cfg(windows)]
 pub mod notify;
 #[cfg(windows)]
+pub mod picker_window;
+#[cfg(windows)]
 pub mod shortcut;
 #[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod timer_ui;
 #[cfg(windows)]
 pub mod token_window;
 #[cfg(windows)]

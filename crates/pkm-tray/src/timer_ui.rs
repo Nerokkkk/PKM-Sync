@@ -1,0 +1,131 @@
+//! 타이머와 화면 연결: 단축키를 워커 요청으로 바꾸고, 워커가 돌려준 UI 요청을 화면 명령으로 바꿔 알림·팝업·툴팁에 반영한다.
+//! (작업 카드 14 기준 3·5·6) 서비스는 워커 스레드 하나에서만 돌고, 여기서는 채널로만 요청한다.
+//! 윈도우 없이 확인할 수 있는 부분(요청 변환, 문구)은 `screen`, `confirm_state`, `picker_state`에 있다.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use focus_timer::service::{TimerService, TimerStatus, UiRequest};
+use focus_timer::state_machine::TimerEvent;
+
+use crate::hotkey::HotkeyAction;
+use crate::log::{log, log_event};
+use crate::notify;
+use crate::screen::{timer_tooltip, to_screen, ScreenCommand};
+use crate::timer_worker::{TimerWorker, WorkerRequest, WorkerSender};
+use crate::ui::UiHandle;
+use crate::win_events::wake;
+
+/// 알림 제목.
+const TOAST_TITLE: &str = "PKM Sync 포커스 타이머";
+
+/// 툴팁 경과 시간을 다시 그리도록 메시지 루프를 깨우는 간격.
+const TICK: Duration = Duration::from_secs(1);
+
+pub struct TimerUi {
+    worker: TimerWorker,
+    status: TimerStatus,
+    /// 시작 점검(`TimerService::open`)이 돌려준 요청. 화면이 준비된 뒤 첫 `drain`에서 처리한다.
+    startup: Vec<UiRequest>,
+    stop_ticker: Arc<AtomicBool>,
+}
+
+impl TimerUi {
+    /// 서비스를 워커 스레드로 옮기고 1초 깨우기 스레드를 시작한다.
+    /// 반환값의 `WorkerSender`는 UI 스레드의 팝업들이 선택 결과를 보내는 데 쓴다.
+    pub fn start(service: TimerService, startup: Vec<UiRequest>) -> (Self, WorkerSender) {
+        let status = service.status();
+        let worker = TimerWorker::spawn_with_notify(service, wake);
+        let sender = worker.sender();
+        let stop_ticker = Arc::new(AtomicBool::new(false));
+        let stop = stop_ticker.clone();
+        // 깨우기 스레드는 멈춤 표시만 보고 스스로 끝난다. 끝낼 때 기다리지 않는다.
+        if let Err(e) = std::thread::Builder::new()
+            .name("timer-tick".into())
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(TICK);
+                    wake();
+                }
+            })
+        {
+            log(format!("타이머 깨우기 스레드 시작 실패: {e}"));
+        }
+        let ui = Self {
+            worker,
+            status,
+            startup,
+            stop_ticker,
+        };
+        (ui, sender)
+    }
+
+    /// 단축키 하나를 처리한다.
+    pub fn on_hotkey(&self, ui: &UiHandle, action: HotkeyAction) {
+        log_event(format!("단축키: {}", action.label()));
+        match action {
+            HotkeyAction::Start => {
+                // 확인 팝업이 떠 있는 동안에는 새 시작 대신 팝업을 앞으로 가져온다.
+                if matches!(self.status, TimerStatus::Confirming { .. }) {
+                    ui.focus_confirm();
+                } else {
+                    ui.open_picker();
+                }
+            }
+            HotkeyAction::PauseResume => self.send(match self.status {
+                TimerStatus::Paused { .. } => TimerEvent::Resume,
+                _ => TimerEvent::Pause,
+            }),
+            HotkeyAction::Stop => self.send(TimerEvent::Stop),
+        }
+    }
+
+    fn send(&self, event: TimerEvent) {
+        if self
+            .worker
+            .sender()
+            .send(WorkerRequest::Event(event))
+            .is_err()
+        {
+            log("타이머 워커가 이미 끝나 요청을 보내지 못했습니다");
+        }
+    }
+
+    /// 워커가 돌려준 UI 요청을 모두 화면에 반영한다.
+    pub fn drain(&mut self, ui: &UiHandle) {
+        let startup = std::mem::take(&mut self.startup);
+        for request in startup {
+            self.apply(ui, request);
+        }
+        while let Some(request) = self.worker.try_recv() {
+            self.apply(ui, request);
+        }
+    }
+
+    fn apply(&mut self, ui: &UiHandle, request: UiRequest) {
+        for command in to_screen(request) {
+            match command {
+                ScreenCommand::Toast { text, persistent } => {
+                    notify::show_toast(ui, TOAST_TITLE, &text, persistent);
+                }
+                ScreenCommand::OpenConfirm(dialog) => ui.open_confirm(dialog),
+                ScreenCommand::FocusConfirm => ui.focus_confirm(),
+                ScreenCommand::AskSwitch(question) => ui.ask_switch(question),
+                ScreenCommand::SetStatus(status) => self.status = status,
+            }
+        }
+    }
+
+    /// 트레이 툴팁 문구. 대기 상태면 `None`(트레이가 기본 문구를 쓴다).
+    pub fn tooltip(&self) -> Option<String> {
+        (self.status != TimerStatus::Idle)
+            .then(|| timer_tooltip(&self.status, self.worker.elapsed_seconds()))
+    }
+
+    /// 깨우기 스레드를 멈추고 워커가 끝날 때까지 기다린다.
+    pub fn quit(self) {
+        self.stop_ticker.store(true, Ordering::SeqCst);
+        self.worker.quit();
+    }
+}
