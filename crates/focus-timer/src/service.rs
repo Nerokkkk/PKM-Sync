@@ -9,8 +9,11 @@ use pkm_core::clock::Clock;
 use pkm_core::source::Task;
 use pkm_core::store::Store;
 
-use crate::recovery::{DiscardedSession, RecoveredSession};
-use crate::state_machine::{ConfirmRequest, Notice, State, TimerEvent};
+use crate::persist::{apply, heartbeat, load_state};
+use crate::recovery::{
+    self, recover_on_startup, start_gate, DiscardedSession, RecoveredSession, StartGate,
+};
+use crate::state_machine::{transition, ConfirmRequest, Effect, Notice, State, TimerEvent};
 
 /// 트레이 툴팁·아이콘에 쓸 현재 상태 요약.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,18 +53,36 @@ pub enum UiRequest {
     },
 }
 
-/// 타이머 서비스.
+/// 타이머 서비스. 상태 기계(전이), persist(DB 반영), recovery(시작 점검·복구)를 조합할 뿐 새 규칙을 만들지 않는다.
 pub struct TimerService {
     store: Store,
-    #[allow(dead_code)] // 구현 시 이 줄 제거
     clock: Arc<dyn Clock>,
     state: State,
 }
 
 impl TimerService {
     /// 시작 점검(복구)을 한 번 돌리고 그 결과를 UI 요청으로 돌려준 뒤, DB에서 현재 상태를 읽는다.
-    pub fn open(_store: Store, _clock: Arc<dyn Clock>) -> rusqlite::Result<(Self, Vec<UiRequest>)> {
-        todo!("구현: 개발자")
+    pub fn open(
+        mut store: Store,
+        clock: Arc<dyn Clock>,
+    ) -> rusqlite::Result<(Self, Vec<UiRequest>)> {
+        let report = recover_on_startup(&mut store)?;
+        let mut ui = Vec::new();
+        if !report.discarded.is_empty() {
+            ui.push(UiRequest::ShortSessionsDiscarded(report.discarded));
+        }
+        if !report.pending.is_empty() {
+            ui.push(UiRequest::ReviewRecovered(report.pending));
+        }
+        let state = load_state(&store)?;
+        Ok((
+            Self {
+                store,
+                clock,
+                state,
+            },
+            ui,
+        ))
     }
 
     /// 지금 상태.
@@ -75,32 +96,135 @@ impl TimerService {
     }
 
     /// 이벤트 하나를 처리한다. DB 반영이 성공한 뒤에만 메모리 상태를 바꾼다.
-    pub fn handle(&mut self, _event: TimerEvent) -> Vec<UiRequest> {
-        todo!("구현: 개발자")
+    pub fn handle(&mut self, event: TimerEvent) -> Vec<UiRequest> {
+        if let Some(refused) = self.refuse_start(&event) {
+            return refused;
+        }
+        let now = self.clock.now();
+        let (next, effects) = transition(&self.state, event, now);
+        if let Err(e) = apply(&mut self.store, &effects, now) {
+            return vec![record_failed(&e)];
+        }
+        let changed = next != self.state;
+        self.state = next;
+        let mut ui = ui_requests(&effects);
+        if changed {
+            ui.push(UiRequest::UpdateStatus(status_of(&self.state)));
+        }
+        ui
     }
 
     /// 복구 세션을 확정한다.
     pub fn confirm_recovered(
         &mut self,
-        _session_id: i64,
-        _minutes: u32,
-        _complete: bool,
+        session_id: i64,
+        minutes: u32,
+        complete: bool,
     ) -> rusqlite::Result<Vec<UiRequest>> {
-        todo!("구현: 개발자")
+        recovery::confirm_recovered(
+            &mut self.store,
+            session_id,
+            minutes,
+            complete,
+            self.clock.now(),
+        )?;
+        self.reload_state_after_recovery()
     }
 
     /// 복구 세션을 버린다.
-    pub fn discard_recovered(&mut self, _session_id: i64) -> rusqlite::Result<Vec<UiRequest>> {
-        todo!("구현: 개발자")
+    pub fn discard_recovered(&mut self, session_id: i64) -> rusqlite::Result<Vec<UiRequest>> {
+        recovery::discard_recovered(&mut self.store, session_id)?;
+        self.reload_state_after_recovery()
     }
 
     /// 진행 중 세션이 있을 때만 하트비트를 기록한다. 상태는 바꾸지 않는다.
     pub fn heartbeat(&mut self) -> rusqlite::Result<()> {
-        todo!("구현: 개발자")
+        if matches!(self.state, State::Running(_) | State::Paused(_)) {
+            heartbeat(&mut self.store, self.clock.now())?;
+        }
+        Ok(())
     }
 
     /// 윈도우·프로그램 종료: 진행 중 세션을 마감 규칙대로 기록한다. 없으면 아무것도 쓰지 않는다.
-    pub fn shutdown(&mut self, _at: DateTime<Utc>) -> rusqlite::Result<()> {
-        todo!("구현: 개발자")
+    pub fn shutdown(&mut self, at: DateTime<Utc>) -> rusqlite::Result<()> {
+        if !matches!(self.state, State::Running(_) | State::Paused(_)) {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let (next, effects) = transition(&self.state, TimerEvent::Shutdown { at }, now);
+        apply(&mut self.store, &effects, now)?;
+        self.state = next;
+        Ok(())
     }
+
+    /// 처리 안 된 복구 세션이 있으면 `Start`·`StopAndStart`를 거부하는 UI 요청.
+    /// 확인 팝업을 기다리는 중(`Confirming`)에는 상태 기계가 팝업을 앞으로 가져오므로 거르지 않는다.
+    fn refuse_start(&self, event: &TimerEvent) -> Option<Vec<UiRequest>> {
+        let is_start = matches!(event, TimerEvent::Start(_) | TimerEvent::StopAndStart(_));
+        if !is_start || matches!(self.state, State::Confirming(_)) {
+            return None;
+        }
+        match start_gate(&self.store) {
+            Ok(StartGate::Allowed) => None,
+            Ok(StartGate::Blocked { pending }) => Some(vec![UiRequest::RecoveryFirst { pending }]),
+            // 확인하지 못했으니 시작하지 않는 쪽이 안전하다.
+            Err(e) => Some(vec![record_failed(&e)]),
+        }
+    }
+
+    /// 복구 처리 뒤 DB에서 상태를 다시 읽는다. 바뀌었으면 상태 갱신 요청을 돌려준다.
+    /// 진행 중이거나 확인 팝업 중인 세션은 DB에 없는 정보(보관한 다음 할 일 등)가 있어 다시 읽지 않는다.
+    fn reload_state_after_recovery(&mut self) -> rusqlite::Result<Vec<UiRequest>> {
+        if !matches!(self.state, State::Idle | State::Closed { .. }) {
+            return Ok(vec![]);
+        }
+        let next = load_state(&self.store)?;
+        let changed = status_of(&next) != status_of(&self.state);
+        self.state = next;
+        Ok(if changed {
+            vec![UiRequest::UpdateStatus(status_of(&self.state))]
+        } else {
+            vec![]
+        })
+    }
+}
+
+fn record_failed(e: &rusqlite::Error) -> UiRequest {
+    UiRequest::RecordFailed {
+        message: e.to_string(),
+    }
+}
+
+fn status_of(state: &State) -> TimerStatus {
+    match state {
+        State::Idle | State::Closed { .. } => TimerStatus::Idle,
+        State::Running(s) => TimerStatus::Running {
+            task_title: s.task.title.clone(),
+        },
+        State::Paused(s) => TimerStatus::Paused {
+            task_title: s.task.title.clone(),
+        },
+        State::Confirming(p) => TimerStatus::Confirming {
+            task_title: p.session.task.title.clone(),
+        },
+    }
+}
+
+/// 효과에서 화면이 할 일만 뽑는다. DB 효과는 이미 반영됐으므로 건너뛴다.
+fn ui_requests(effects: &[Effect]) -> Vec<UiRequest> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Notify { notice, persistent } => Some(UiRequest::ShowNotice {
+                notice: notice.clone(),
+                persistent: *persistent,
+            }),
+            Effect::OpenConfirmDialog(request) => {
+                Some(UiRequest::OpenConfirmDialog(request.clone()))
+            }
+            Effect::FocusConfirmDialog => Some(UiRequest::FocusConfirmDialog),
+            Effect::AskStopAndStart(task) => Some(UiRequest::AskStopAndStart(task.clone())),
+            _ => None,
+        })
+        .collect()
 }
