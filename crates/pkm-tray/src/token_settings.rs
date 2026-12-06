@@ -7,6 +7,16 @@ use std::fmt;
 use pkm_core::source::{SourceError, TaskSource};
 use pkm_core::token::{TokenError, TokenStore};
 
+/// 자격 증명 관리자에 토큰을 저장하는 항목 이름 (윈도우 자격 증명 관리자에 "PKM Sync"로 보인다).
+pub const TOKEN_SERVICE: &str = "PKM Sync";
+pub const TOKEN_ACCOUNT: &str = "todoist";
+
+/// 토큰 저장소: 윈도우 자격 증명 관리자.
+#[cfg(windows)]
+pub fn credential_store() -> pkm_core::token::CredentialTokenStore {
+    pkm_core::token::CredentialTokenStore::new(TOKEN_SERVICE, TOKEN_ACCOUNT)
+}
+
 /// 토큰 저장 오류. 입력한 값을 담지 않는다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenSaveError {
@@ -19,23 +29,35 @@ pub enum TokenSaveError {
 }
 
 impl fmt::Display for TokenSaveError {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("구현: 개발자")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("토큰을 입력해 주세요."),
+            Self::Invalid => f.write_str("토큰에 공백이 들어 있습니다. 다시 붙여 넣어 주세요."),
+            Self::Store(reason) => write!(f, "토큰을 저장하지 못했습니다: {reason}"),
+        }
     }
 }
 
 impl std::error::Error for TokenSaveError {}
 
 impl From<TokenError> for TokenSaveError {
-    fn from(_e: TokenError) -> Self {
-        todo!("구현: 개발자")
+    fn from(e: TokenError) -> Self {
+        match e {
+            TokenError::Invalid => Self::Invalid,
+            TokenError::Backend(reason) => Self::Store(reason),
+        }
     }
 }
 
 /// [저장]: 앞뒤 공백(붙여 넣을 때 딸려 오는 줄바꿈 포함)을 지우고 토큰 저장소에 저장한다.
 /// 실패하면 저장소의 기존 토큰은 그대로다.
-pub fn save_token(_store: &dyn TokenStore, _input: &str) -> Result<(), TokenSaveError> {
-    todo!("구현: 개발자")
+pub fn save_token(store: &dyn TokenStore, input: &str) -> Result<(), TokenSaveError> {
+    let token = input.trim();
+    if token.is_empty() {
+        return Err(TokenSaveError::Empty);
+    }
+    store.set(token)?;
+    Ok(())
 }
 
 /// [연결 확인] 결과.
@@ -51,8 +73,11 @@ pub enum ConnectionCheck {
 
 impl ConnectionCheck {
     /// 저장된 토큰으로 만든 소스에서 오늘 목록을 한 번 불러온 결과.
-    pub fn from_today(_result: Result<Vec<pkm_core::source::Task>, SourceError>) -> Self {
-        todo!("구현: 개발자")
+    pub fn from_today(result: Result<Vec<pkm_core::source::Task>, SourceError>) -> Self {
+        match result {
+            Ok(tasks) => Self::Connected(tasks.len()),
+            Err(e) => Self::Failed(e),
+        }
     }
 
     /// 화면에 보여 줄 문구.
@@ -60,17 +85,35 @@ impl ConnectionCheck {
     /// - 토큰 오류(401): 토큰을 다시 입력하라는 안내
     /// - 재시도 가능(네트워크 등): 네트워크 오류 안내
     /// - 토큰 없음: 토큰을 먼저 저장하라는 안내
+    ///
+    /// 서버가 돌려준 오류 문구는 싣지 않는다(종류별 고정 문구만).
     pub fn message(&self) -> String {
-        todo!("구현: 개발자")
+        match self {
+            Self::NoToken => "토큰이 없습니다. 토큰을 먼저 저장해 주세요.".into(),
+            Self::Connected(n) => format!("연결됨: 오늘 할 일 {n}개"),
+            Self::Failed(SourceError::Auth) => {
+                "토큰 오류: 토큰이 올바르지 않거나 만료되었습니다. 토큰을 다시 입력해 주세요."
+                    .into()
+            }
+            Self::Failed(SourceError::Retryable(_)) => {
+                "네트워크 오류: Todoist에 연결하지 못했습니다. 잠시 뒤 다시 확인해 주세요.".into()
+            }
+            Self::Failed(_) => "연결 실패: 예상하지 못한 오류입니다. 로그를 확인해 주세요.".into(),
+        }
     }
 }
 
 /// 저장된 토큰이 있으면 `make_source`로 소스를 만들어 오늘 목록을 한 번 불러온다.
 pub fn check_connection<S: TaskSource>(
-    _store: &dyn TokenStore,
-    _make_source: impl FnOnce(&str) -> S,
+    store: &dyn TokenStore,
+    make_source: impl FnOnce(&str) -> S,
 ) -> ConnectionCheck {
-    todo!("구현: 개발자")
+    match store.get() {
+        Ok(Some(token)) => ConnectionCheck::from_today(make_source(token.expose()).today()),
+        Ok(None) => ConnectionCheck::NoToken,
+        // 저장소 오류 문구는 토큰을 담지 않지만 화면에는 종류만 보인다.
+        Err(_) => ConnectionCheck::Failed(SourceError::Other("토큰 저장소 오류".into())),
+    }
 }
 
 #[cfg(test)]

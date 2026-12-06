@@ -101,6 +101,7 @@ fn run_loop() -> Result<(), String> {
                     Err(e) => log(e),
                 },
                 TrayCommand::OpenPicker => ui.open_picker(),
+                TrayCommand::OpenTokenSettings => ui.open_token_settings(),
                 TrayCommand::ToastTest => notify::show_reminder(
                     &ui,
                     "집중이 일시정지됐습니다",

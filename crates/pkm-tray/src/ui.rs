@@ -14,6 +14,7 @@ use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use crate::log::{log, log_event};
+use crate::token_window::TokenWindow;
 use crate::ui_state::{Applied, UiCommand, UiState};
 
 /// UI 스레드가 끝나기를 기다리는 최대 시간. 넘으면 기다리지 않고 프로그램을 계속 끝낸다.
@@ -65,6 +66,11 @@ impl UiHandle {
     /// 빈 선택 팝업을 연다. 이미 열려 있으면 앞으로 가져온다.
     pub fn open_picker(&self) {
         self.send(UiCommand::OpenPicker);
+    }
+
+    /// Todoist 토큰 입력 창을 연다. 이미 열려 있으면 앞으로 가져온다.
+    pub fn open_token_settings(&self) {
+        self.send(UiCommand::OpenTokenSettings);
     }
 
     /// 토스트를 못 띄웠을 때 같은 내용을 보여 주는 항상 위 창.
@@ -140,6 +146,7 @@ const HIDE_ROOT_FRAMES: u8 = 3;
 struct UiApp {
     rx: Receiver<UiCommand>,
     state: UiState,
+    token: Option<TokenWindow>,
     hide_root_frames: u8,
 }
 
@@ -148,6 +155,7 @@ impl UiApp {
         Self {
             rx,
             state: UiState::default(),
+            token: None,
             hide_root_frames: 0,
         }
     }
@@ -156,6 +164,9 @@ impl UiApp {
         for applied in self.state.apply_pending(&self.rx) {
             match applied {
                 Applied::PickerOpened | Applied::PickerFocused => log_event("선택 팝업 열기"),
+                Applied::TokenSettingsOpened | Applied::TokenSettingsFocused => {
+                    log_event("토큰 설정 창 열기")
+                }
                 Applied::FallbackOpened(title) => log(format!("대체 창 열기: {title}")),
                 Applied::QuitRequested => {}
             }
@@ -189,6 +200,7 @@ impl eframe::App for UiApp {
         if self.state.picker_open {
             self.show_picker(&ctx);
         }
+        self.show_token_settings(&ctx);
         self.show_fallbacks(&ctx);
     }
 }
@@ -221,6 +233,19 @@ impl UiApp {
         if close {
             self.state.close_picker();
             log("선택 팝업 닫기");
+        }
+    }
+
+    fn show_token_settings(&mut self, ctx: &egui::Context) {
+        if !self.state.token_open {
+            self.token = None;
+            return;
+        }
+        let focus = std::mem::take(&mut self.state.focus_token);
+        let window = self.token.get_or_insert_with(TokenWindow::new);
+        if window.show(ctx, focus) {
+            self.state.close_token();
+            self.token = None;
         }
     }
 
