@@ -165,6 +165,28 @@ pub enum Effect {
     AskStopAndStart(Task),
 }
 
+impl Effect {
+    /// 이 효과가 DB에 쓰는지. 알림·팝업·질문처럼 화면만 다루는 효과는 `false`.
+    /// 새 효과를 만들면 여기서 정해야 하도록 `_` 없이 모두 나열한다.
+    pub fn writes_db(&self) -> bool {
+        match self {
+            Effect::SessionStarted { .. }
+            | Effect::PauseStarted { .. }
+            | Effect::PauseEnded { .. }
+            | Effect::SessionEnded { .. }
+            | Effect::AutoDiscarded { .. }
+            | Effect::AutoClosed { .. }
+            | Effect::Confirmed { .. }
+            | Effect::Discarded
+            | Effect::EnqueueOutbox(_) => true,
+            Effect::Notify { .. }
+            | Effect::OpenConfirmDialog(_)
+            | Effect::FocusConfirmDialog
+            | Effect::AskStopAndStart(_) => false,
+        }
+    }
+}
+
 /// 실제 작업시간 댓글 문구.
 pub fn comment_text(minutes: u32) -> String {
     format!("실제 작업시간: {minutes}분")

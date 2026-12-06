@@ -8,6 +8,7 @@ pub mod duration_calc;
 pub mod persist;
 pub mod picker;
 pub mod recovery;
+pub mod service;
 pub mod state_machine;
 
 #[cfg(test)]
