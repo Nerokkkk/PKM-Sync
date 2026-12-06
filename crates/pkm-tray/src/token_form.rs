@@ -14,6 +14,9 @@ pub struct TokenForm {
     pub result: Option<String>,
     /// 연결 확인이 백그라운드에서 돌고 있는지.
     pub checking: bool,
+    /// 요청 세대 번호. 내부 상태이므로 직접 바꾸지 말 것(읽어서 `finish_check_for`에 넘기는 용도).
+    /// 확인을 시작하거나 토큰을 저장할 때마다 올라가서, 그 전에 시작한 확인의 늦은 결과를 알아본다.
+    pub request: u64,
 }
 
 impl TokenForm {
@@ -23,6 +26,9 @@ impl TokenForm {
         match save_token(store, &self.input) {
             Ok(()) => {
                 self.input.clear();
+                // 이전 토큰으로 시작한 확인의 결과는 이제 소용없다.
+                self.request += 1;
+                self.checking = false;
                 self.result = Some("토큰을 저장했습니다.".into());
                 true
             }
@@ -39,12 +45,21 @@ impl TokenForm {
             return false;
         }
         self.checking = true;
+        self.request += 1;
         self.result = Some("연결을 확인하는 중입니다...".into());
         true
     }
 
-    /// 백그라운드 확인이 끝났을 때.
+    /// 가장 최근에 시작한 확인이 끝났을 때.
     pub fn finish_check(&mut self, check: &ConnectionCheck) {
+        self.finish_check_for(self.request, check);
+    }
+
+    /// `request` 번호로 시작한 확인이 끝났을 때. 그 뒤에 토큰을 저장했거나 새 확인을 시작했다면 결과를 버린다.
+    pub fn finish_check_for(&mut self, request: u64, check: &ConnectionCheck) {
+        if request != self.request || !self.checking {
+            return;
+        }
         self.checking = false;
         self.result = Some(check.message());
     }

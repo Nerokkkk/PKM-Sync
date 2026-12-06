@@ -45,6 +45,8 @@ pub enum RefreshOutcome {
     AlreadyRunning,
     /// 실패했다. 이전 목록은 그대로다.
     Failed(CacheStatus),
+    /// 갱신하는 동안 토큰이 바뀌어 이전 토큰의 결과(성공·실패 모두)를 버렸다. 캐시는 그대로다.
+    Discarded,
 }
 
 /// 캐시 안쪽 상태. 목록 둘과 상태는 항상 함께 바뀐다(반쪽 갱신 없음).
@@ -56,6 +58,8 @@ struct State {
     last_success: Option<DateTime<Utc>>,
     /// 마지막 시도(성공·실패) 시각.
     last_attempt: Option<DateTime<Utc>>,
+    /// 토큰 세대 번호. `token_changed`마다 올라가며, 갱신 시작과 끝의 세대가 다르면 그 결과를 버린다.
+    token_generation: u64,
 }
 
 /// 할 일 목록 캐시. 여러 스레드에서 함께 쓸 수 있다.
@@ -98,6 +102,7 @@ impl TaskCache {
                 status: CacheStatus::Loading,
                 last_success: None,
                 last_attempt: None,
+                token_generation: 0,
             }),
             running: AtomicBool::new(false),
         }
@@ -149,6 +154,7 @@ impl TaskCache {
         let mut state = self.lock();
         state.last_success = None;
         state.last_attempt = None;
+        state.token_generation += 1;
     }
 
     /// 필요하면(처음이거나 5분이 지났으면) 오늘·기한 지난 목록을 새로 불러온다.
@@ -162,15 +168,23 @@ impl TaskCache {
             return RefreshOutcome::AlreadyRunning;
         }
         let _running = RunningGuard(&self.running);
-        if !self.is_stale(&self.lock()) {
-            return RefreshOutcome::NotNeeded;
-        }
+        let generation = {
+            let state = self.lock();
+            if !self.is_stale(&state) {
+                return RefreshOutcome::NotNeeded;
+            }
+            state.token_generation
+        };
         // 소스 호출 중에는 잠금을 잡지 않는다. 둘 다 성공했을 때만 한꺼번에 바꾼다.
         let result = source
             .today()
             .and_then(|t| source.overdue().map(|o| (t, o)));
         let now = self.clock.now();
         let mut state = self.lock();
+        if state.token_generation != generation {
+            // 이전 토큰으로 받은 결과다. 목록·상태·재시도 대기 어느 쪽에도 반영하지 않는다.
+            return RefreshOutcome::Discarded;
+        }
         state.last_attempt = Some(now);
         match result {
             Ok((today, overdue)) => {
