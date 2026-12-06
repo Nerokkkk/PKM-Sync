@@ -77,6 +77,11 @@ impl ConfirmDialog {
         self.enter()
     }
 
+    /// [취소]: 종료를 취소하고 진행 중(또는 일시정지)으로 돌아간다.
+    pub fn cancel(&self) -> TimerEvent {
+        todo!("구현: 개발자 (Master 요청 A)")
+    }
+
     /// [버리기].
     pub fn discard(&self) -> TimerEvent {
         TimerEvent::Discard
