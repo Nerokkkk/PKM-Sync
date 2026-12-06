@@ -72,6 +72,11 @@ impl ConfirmDialog {
         self.confirm(self.request.minutes)
     }
 
+    /// [기록] 클릭: Enter와 같은 경로 (수정 중이면 입력한 분, 아니면 계산값). 입력이 잘못되면 오류.
+    pub fn record_button(&self) -> Result<TimerEvent, MinutesError> {
+        todo!("구현: 개발자 (PR #16 리뷰 지적 2)")
+    }
+
     /// [버리기].
     pub fn discard(&self) -> TimerEvent {
         TimerEvent::Discard

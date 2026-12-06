@@ -19,6 +19,9 @@ pub enum WorkerRequest {
     Quit,
 }
 
+/// 진행 중 세션의 하트비트 간격 (TRD 6장). 강제 종료 때 마지막 하트비트로 마감한다.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
 /// 작업 시간을 다시 계산하는 간격.
 const ELAPSED_TICK: Duration = Duration::from_millis(500);
 
@@ -91,6 +94,11 @@ impl TimerWorker {
             join: Some(join),
             elapsed,
         }
+    }
+
+    /// `spawn`과 같고 하트비트 간격을 정한다 (테스트는 짧은 간격). 진행 중 세션이 있을 때만 하트비트를 쓴다.
+    pub fn spawn_with_heartbeat(_service: TimerService, _interval: Duration) -> Self {
+        todo!("구현: 개발자 (PR #16 리뷰 지적 1-추가)")
     }
 
     /// 지금까지의 작업 시간(초). 워커가 최대 1초 간격으로 갱신한다.

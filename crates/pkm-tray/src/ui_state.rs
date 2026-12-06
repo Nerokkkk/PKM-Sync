@@ -2,6 +2,8 @@
 
 use std::sync::mpsc::Receiver;
 
+use focus_timer::service::TimerStatus;
+
 use crate::confirm_state::ConfirmDialog;
 use crate::screen::SwitchQuestion;
 
@@ -24,6 +26,8 @@ pub enum UiCommand {
         title: String,
         text: String,
     },
+    /// 워커가 알린 타이머 상태. 확인 팝업은 상태가 Confirming을 벗어날 때 닫는다 (PR #16 리뷰 지적 3).
+    Status(TimerStatus),
     Quit,
 }
 
@@ -109,6 +113,7 @@ impl UiState {
                 });
                 Applied::FallbackOpened(title)
             }
+            UiCommand::Status(_status) => todo!("구현: 개발자 (PR #16 리뷰 지적 3)"),
             UiCommand::Quit => {
                 self.quit_requested = true;
                 Applied::QuitRequested
