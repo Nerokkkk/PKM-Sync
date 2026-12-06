@@ -5,6 +5,7 @@ pub mod confirm_state;
 pub mod hotkey;
 pub mod picker_state;
 pub mod screen;
+pub mod startup_error;
 pub mod timer_worker;
 pub mod toast_policy;
 pub mod token_form;

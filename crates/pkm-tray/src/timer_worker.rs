@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use focus_timer::service::{TimerService, UiRequest};
 use focus_timer::state_machine::TimerEvent;
@@ -58,33 +58,56 @@ impl TimerWorker {
     }
 
     /// `spawn`과 같고, UI 요청을 내보낼 때마다 `notify`를 부른다(받는 쪽 메시지 루프를 깨우는 용도).
-    pub fn spawn_with_notify(
+    pub fn spawn_with_notify(service: TimerService, notify: impl Fn() + Send + 'static) -> Self {
+        Self::start(service, notify, HEARTBEAT_INTERVAL)
+    }
+
+    /// `spawn`과 같고 하트비트 간격을 정한다 (테스트는 짧은 간격). 진행 중 세션이 있을 때만 하트비트를 쓴다.
+    pub fn spawn_with_heartbeat(service: TimerService, interval: Duration) -> Self {
+        Self::start(service, || {}, interval)
+    }
+
+    fn start(
         mut service: TimerService,
         notify: impl Fn() + Send + 'static,
+        heartbeat_interval: Duration,
     ) -> Self {
         let (tx, rx) = channel::<WorkerRequest>();
         let (ui_tx, ui_rx) = channel();
         let elapsed = Arc::new(AtomicI64::new(service.elapsed_seconds()));
         let shared = elapsed.clone();
-        let join = std::thread::spawn(move || loop {
-            match rx.recv_timeout(ELAPSED_TICK) {
-                Ok(WorkerRequest::Event(event)) => {
-                    let requests = service.handle(event);
-                    shared.store(service.elapsed_seconds(), Ordering::SeqCst);
-                    let any = !requests.is_empty();
-                    for ui in requests {
-                        // 받는 쪽이 사라졌으면 더 보낼 곳이 없다.
-                        if ui_tx.send(ui).is_err() {
-                            return;
+        let tick = ELAPSED_TICK.min(heartbeat_interval);
+        let join = std::thread::spawn(move || {
+            let mut last_heartbeat = Instant::now();
+            loop {
+                let request = rx.recv_timeout(tick);
+                match request {
+                    Ok(WorkerRequest::Event(event)) => {
+                        let requests = service.handle(event);
+                        shared.store(service.elapsed_seconds(), Ordering::SeqCst);
+                        let any = !requests.is_empty();
+                        for ui in requests {
+                            // 받는 쪽이 사라졌으면 더 보낼 곳이 없다.
+                            if ui_tx.send(ui).is_err() {
+                                break;
+                            }
+                        }
+                        if any {
+                            notify();
                         }
                     }
-                    if any {
-                        notify();
+                    Ok(WorkerRequest::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                        close_for_shutdown(&mut service);
+                        return;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        shared.store(service.elapsed_seconds(), Ordering::SeqCst);
                     }
                 }
-                Ok(WorkerRequest::Quit) | Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    shared.store(service.elapsed_seconds(), Ordering::SeqCst);
+                if last_heartbeat.elapsed() >= heartbeat_interval {
+                    last_heartbeat = Instant::now();
+                    // 서비스는 진행 중 세션이 있을 때만 쓴다. 실패해도 다음 간격에 다시 시도한다.
+                    let _ = service.heartbeat();
                 }
             }
         });
@@ -94,11 +117,6 @@ impl TimerWorker {
             join: Some(join),
             elapsed,
         }
-    }
-
-    /// `spawn`과 같고 하트비트 간격을 정한다 (테스트는 짧은 간격). 진행 중 세션이 있을 때만 하트비트를 쓴다.
-    pub fn spawn_with_heartbeat(_service: TimerService, _interval: Duration) -> Self {
-        todo!("구현: 개발자 (PR #16 리뷰 지적 1-추가)")
     }
 
     /// 지금까지의 작업 시간(초). 워커가 최대 1초 간격으로 갱신한다.
@@ -130,4 +148,12 @@ impl TimerWorker {
             let _ = join.join();
         }
     }
+}
+
+/// 워커를 끝낼 때 진행 중 세션을 지금 시각으로 마감해 기록한다. 대기 상태면 아무것도 쓰지 않는다.
+/// 이 기록이 없으면 다음 실행의 복구가 마지막 하트비트(없으면 시작 시각)로 마감해 작업 시간이 사라진다.
+fn close_for_shutdown(service: &mut TimerService) {
+    let now = service.now();
+    // 실패해도 더 할 수 있는 일이 없다. 다음 실행의 복구가 마지막 하트비트로 마감한다.
+    let _ = service.shutdown(now);
 }

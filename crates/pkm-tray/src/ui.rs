@@ -24,6 +24,9 @@ use crate::timer_worker::{WorkerRequest, WorkerSender};
 use crate::token_window::TokenWindow;
 use crate::ui_state::{Applied, UiCommand, UiState};
 
+/// 확인 팝업에서 요청을 보낸 뒤 버튼을 막아 두는 시간. 기록이 실패해 팝업이 남으면 이 시간 뒤 다시 누를 수 있다.
+const CONFIRM_BUSY: Duration = Duration::from_millis(1500);
+
 /// UI 스레드가 끝나기를 기다리는 최대 시간. 넘으면 기다리지 않고 프로그램을 계속 끝낸다.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -78,6 +81,11 @@ impl UiHandle {
     /// 기록 확인 팝업을 연다.
     pub fn open_confirm(&self, dialog: ConfirmDialog) {
         self.send(UiCommand::OpenConfirm(dialog));
+    }
+
+    /// 워커가 알린 타이머 상태를 UI 스레드에 전한다. 확인 팝업은 상태가 확인 대기를 벗어나면 닫힌다.
+    pub fn set_status(&self, status: focus_timer::service::TimerStatus) {
+        self.send(UiCommand::Status(status));
     }
 
     /// 떠 있는 기록 확인 팝업을 앞으로 가져온다.
@@ -179,6 +187,8 @@ struct UiApp {
     token: Option<TokenWindow>,
     /// 기록 확인 팝업의 분 입력 오류 안내.
     confirm_error: Option<String>,
+    /// 확인 팝업에서 요청을 보낸 시각. 잠시 동안 버튼을 막아 두 번 보내지 않게 한다.
+    confirm_sent_at: Option<Instant>,
     hide_root_frames: u8,
 }
 
@@ -192,6 +202,7 @@ impl UiApp {
             picker: None,
             token: None,
             confirm_error: None,
+            confirm_sent_at: None,
             hide_root_frames: 0,
         }
     }
@@ -210,6 +221,11 @@ impl UiApp {
                 }
                 Applied::ConfirmFocused => log("기록 확인 팝업을 앞으로"),
                 Applied::SwitchAsked => log("다른 할 일 시작 질문"),
+                Applied::StatusUpdated => {
+                    if self.state.confirm.is_none() {
+                        self.confirm_sent_at = None;
+                    }
+                }
                 Applied::TokenSettingsOpened | Applied::TokenSettingsFocused => {
                     log_event("토큰 설정 창 열기")
                 }
@@ -282,21 +298,32 @@ impl UiApp {
 
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let focus = std::mem::take(&mut self.state.focus_confirm);
+        let busy = self
+            .confirm_sent_at
+            .is_some_and(|at| at.elapsed() < CONFIRM_BUSY);
         let Some(dialog) = self.state.confirm.as_mut() else {
             return;
         };
-        if show_confirm(ctx, dialog, &mut self.confirm_error, focus, &self.worker) {
-            self.state.close_confirm();
-            self.confirm_error = None;
-            log("기록 확인 팝업 닫기");
+        // 팝업은 닫지 않는다. 워커가 상태를 알리면 `UiState`가 닫고, 기록이 실패하면 남아서 다시 누를 수 있다.
+        if show_confirm(
+            ctx,
+            dialog,
+            &mut self.confirm_error,
+            focus,
+            busy,
+            &self.worker,
+        ) {
+            self.confirm_sent_at = Some(Instant::now());
+            log("기록 확인 팝업: 요청 보냄");
         }
     }
 
     fn show_switch(&mut self, ctx: &egui::Context) {
+        let focus = std::mem::take(&mut self.state.focus_switch);
         let Some(question) = self.state.switch.as_ref() else {
             return;
         };
-        if show_switch(ctx, question, &self.worker) {
+        if show_switch(ctx, question, focus, &self.worker) {
             self.state.close_switch();
         }
     }

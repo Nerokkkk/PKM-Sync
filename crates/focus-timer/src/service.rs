@@ -91,6 +91,11 @@ impl TimerService {
         &self.state
     }
 
+    /// 주입한 시계의 지금 시각 (종료 마감 시각 등에 쓴다).
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
     /// 지금 상태 요약 (툴팁·아이콘용).
     pub fn status(&self) -> TimerStatus {
         status_of(&self.state)

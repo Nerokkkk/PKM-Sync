@@ -142,3 +142,18 @@ fn focus_confirm_without_dialog_does_nothing() {
     state.apply(UiCommand::FocusConfirm);
     assert!(!state.focus_confirm);
 }
+
+// ---- 시작 실패 안내 문구 ----
+
+#[test]
+fn startup_error_message_names_reason_and_log_location() {
+    let text = pkm_tray::startup_error::message(
+        "기록 DB 열기 실패: unable to open database file",
+        Some(r"%LOCALAPPDATA%\PKM Sync\logs\pkm-tray.log"),
+    );
+    assert!(text.contains("기록 DB 열기 실패"), "{text}");
+    assert!(text.contains("%LOCALAPPDATA%"), "{text}");
+    assert!(!pkm_tray::startup_error::TITLE.trim().is_empty());
+    let none = pkm_tray::startup_error::message("원인", None);
+    assert!(none.contains("원인"), "{none}");
+}

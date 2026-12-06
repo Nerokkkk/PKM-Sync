@@ -10,16 +10,17 @@ use focus_timer::task_cache::TaskCache;
 use pkm_core::clock::SystemClock;
 use pkm_core::config;
 use pkm_core::store::Store;
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING};
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
 };
 
 use crate::hotkeys::register_all;
 use crate::log::{config_file, db_file, display_path, log, log_event, log_file, open_log_file};
 use crate::notify;
 use crate::single_instance::acquire_single_instance;
+use crate::startup_error;
 use crate::timer_ui::TimerUi;
 use crate::tray::{self, TrayCommand};
 use crate::ui;
@@ -49,8 +50,23 @@ pub fn run() -> i32 {
         }
         Err(e) => {
             log(format!("오류로 종료: {e}"));
+            show_error_box(&e);
             1
         }
+    }
+}
+
+/// 시작 실패를 메시지 상자로 알린다. 원인과 로그 위치(`%LOCALAPPDATA%` 표기)를 담는다.
+fn show_error_box(reason: &str) {
+    let log_location = log_file().map(|path| display_path(&path));
+    let text = startup_error::message(reason, log_location.as_deref());
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(startup_error::TITLE),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -134,7 +150,13 @@ fn open_timer_service() -> Result<(TimerService, Vec<focus_timer::service::UiReq
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("기록 DB 폴더 만들기 실패: {e}"))?;
     }
-    let store = Store::open(&path).map_err(|e| format!("기록 DB 열기 실패: {e}"))?;
+    // 라이브러리 오류에는 사용자 이름이 든 전체 경로가 들어 있어, 로그와 안내에는 `%LOCALAPPDATA%` 표기로 바꿔 싣는다.
+    let store = Store::open(&path).map_err(|e| {
+        let shown = e
+            .to_string()
+            .replace(&path.display().to_string(), &display_path(&path));
+        format!("기록 DB 열기 실패: {shown}")
+    })?;
     log(format!("기록 DB: {}", display_path(&path)));
     TimerService::open(store, Arc::new(SystemClock))
         .map_err(|e| format!("타이머 시작 점검 실패: {e}"))

@@ -112,7 +112,10 @@ impl TimerUi {
                 ScreenCommand::OpenConfirm(dialog) => ui.open_confirm(dialog),
                 ScreenCommand::FocusConfirm => ui.focus_confirm(),
                 ScreenCommand::AskSwitch(question) => ui.ask_switch(question),
-                ScreenCommand::SetStatus(status) => self.status = status,
+                ScreenCommand::SetStatus(status) => {
+                    ui.set_status(status.clone());
+                    self.status = status;
+                }
             }
         }
     }

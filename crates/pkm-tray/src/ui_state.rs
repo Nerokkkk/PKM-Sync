@@ -41,6 +41,7 @@ pub enum Applied {
     ConfirmOpened,
     ConfirmFocused,
     SwitchAsked,
+    StatusUpdated,
     FallbackOpened(String),
     QuitRequested,
 }
@@ -62,6 +63,8 @@ pub struct UiState {
     pub confirm: Option<ConfirmDialog>,
     pub focus_confirm: bool,
     pub switch: Option<SwitchQuestion>,
+    /// 질문 창이 열릴 때 한 번만 앞으로 가져오게 하는 표시.
+    pub focus_switch: bool,
     pub fallbacks: Vec<FallbackWindow>,
     pub quit_requested: bool,
     next_id: u64,
@@ -102,6 +105,7 @@ impl UiState {
             }
             UiCommand::AskSwitch(question) => {
                 self.switch = Some(question);
+                self.focus_switch = true;
                 Applied::SwitchAsked
             }
             UiCommand::Fallback { title, text } => {
@@ -113,7 +117,14 @@ impl UiState {
                 });
                 Applied::FallbackOpened(title)
             }
-            UiCommand::Status(_status) => todo!("구현: 개발자 (PR #16 리뷰 지적 3)"),
+            UiCommand::Status(status) => {
+                // 확인 팝업은 [기록]·[버리기]가 받아들여져 상태가 확인 대기를 벗어날 때 닫는다.
+                // 기록이 실패하면 상태가 그대로라 팝업이 남아 다시 누를 수 있다.
+                if !matches!(status, TimerStatus::Confirming { .. }) {
+                    self.close_confirm();
+                }
+                Applied::StatusUpdated
+            }
             UiCommand::Quit => {
                 self.quit_requested = true;
                 Applied::QuitRequested
