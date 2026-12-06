@@ -10,6 +10,7 @@ pub const CLEANUP_FRAMES: u8 = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCommand {
     OpenPicker,
+    OpenTokenSettings,
     Fallback { title: String, text: String },
     Quit,
 }
@@ -19,6 +20,8 @@ pub enum UiCommand {
 pub enum Applied {
     PickerOpened,
     PickerFocused,
+    TokenSettingsOpened,
+    TokenSettingsFocused,
     FallbackOpened(String),
     QuitRequested,
 }
@@ -35,6 +38,8 @@ pub struct FallbackWindow {
 pub struct UiState {
     pub picker_open: bool,
     pub focus_picker: bool,
+    pub token_open: bool,
+    pub focus_token: bool,
     pub fallbacks: Vec<FallbackWindow>,
     pub quit_requested: bool,
     next_id: u64,
@@ -52,6 +57,16 @@ impl UiState {
                     Applied::PickerFocused
                 } else {
                     Applied::PickerOpened
+                }
+            }
+            UiCommand::OpenTokenSettings => {
+                let already_open = self.token_open;
+                self.focus_token = already_open;
+                self.token_open = true;
+                if already_open {
+                    Applied::TokenSettingsFocused
+                } else {
+                    Applied::TokenSettingsOpened
                 }
             }
             UiCommand::Fallback { title, text } => {
@@ -81,11 +96,15 @@ impl UiState {
     }
 
     pub fn has_windows(&self) -> bool {
-        self.picker_open || !self.fallbacks.is_empty()
+        self.picker_open || self.token_open || !self.fallbacks.is_empty()
     }
 
     pub fn close_picker(&mut self) {
         self.picker_open = false;
+    }
+
+    pub fn close_token(&mut self) {
+        self.token_open = false;
     }
 
     pub fn close_fallbacks(&mut self, ids: &[u64]) {

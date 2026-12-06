@@ -12,6 +12,7 @@ pub enum TrayCommand {
     OpenPicker,
     ToastTest,
     OpenLog,
+    OpenTokenSettings,
     Quit,
 }
 
@@ -21,6 +22,7 @@ pub struct Tray {
     open_id: MenuId,
     toast_id: MenuId,
     log_id: MenuId,
+    token_id: MenuId,
     quit_id: MenuId,
     /// 마지막으로 툴팁에 반영한 이벤트 번호.
     shown_seq: u64,
@@ -31,12 +33,14 @@ pub fn create() -> Result<Tray, String> {
     let open = MenuItem::new("선택 팝업 열기", true, None);
     let toast = MenuItem::new("지속 알림 시험", true, None);
     let open_log = MenuItem::new("로그 열기", true, None);
+    let token = MenuItem::new("Todoist 토큰 설정", true, None);
     let quit = MenuItem::new("끝내기", true, None);
     let menu = Menu::new();
     menu.append_items(&[
         &open,
         &toast,
         &open_log,
+        &token,
         &PredefinedMenuItem::separator(),
         &quit,
     ])
@@ -52,6 +56,7 @@ pub fn create() -> Result<Tray, String> {
         open_id: open.id().clone(),
         toast_id: toast.id().clone(),
         log_id: open_log.id().clone(),
+        token_id: token.id().clone(),
         quit_id: quit.id().clone(),
         shown_seq: 0,
     })
@@ -68,6 +73,8 @@ impl Tray {
                 commands.push(TrayCommand::ToastTest);
             } else if *event.id() == self.log_id {
                 commands.push(TrayCommand::OpenLog);
+            } else if *event.id() == self.token_id {
+                commands.push(TrayCommand::OpenTokenSettings);
             } else if *event.id() == self.quit_id {
                 commands.push(TrayCommand::Quit);
             }

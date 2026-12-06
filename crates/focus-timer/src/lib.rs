@@ -10,6 +10,7 @@ pub mod picker;
 pub mod recovery;
 pub mod service;
 pub mod state_machine;
+pub mod task_cache;
 
 #[cfg(test)]
 mod tests {

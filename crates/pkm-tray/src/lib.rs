@@ -3,6 +3,8 @@
 
 pub mod hotkey;
 pub mod toast_policy;
+pub mod token_form;
+pub mod token_settings;
 pub mod tooltip;
 pub mod ui_state;
 
@@ -18,6 +20,8 @@ pub mod notify;
 pub mod shortcut;
 #[cfg(windows)]
 pub mod single_instance;
+#[cfg(windows)]
+pub mod token_window;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
