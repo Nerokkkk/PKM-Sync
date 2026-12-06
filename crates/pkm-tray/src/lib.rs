@@ -1,7 +1,11 @@
 //! pkm-tray: 윈도우 트레이 시험 구현 (작업 카드 11).
 //! 윈도우와 무관한 순수 로직은 여기(lib)에, 윈도우 전용 코드는 `cfg(windows)` 모듈에만 둔다.
 
+pub mod confirm_state;
 pub mod hotkey;
+pub mod picker_state;
+pub mod screen;
+pub mod timer_worker;
 pub mod toast_policy;
 pub mod token_form;
 pub mod token_settings;
