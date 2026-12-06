@@ -1,6 +1,6 @@
 # 포커스 타이머 소프트웨어 설계 문서 (SDD, Software Design Document)
 
-> 버전: 0.5 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-05 · 상태: 검토 대기
+> 버전: 0.6 (초안) · 작성일: 2026-12-02 · 수정일: 2026-12-05 · 상태: 검토 대기
 > 관련 문서: [PRD](./PRD.md) · [TRD](./TRD.md) · [사용자 여정](./USER-JOURNEY.md)
 
 ## 목차
@@ -313,7 +313,7 @@ sequenceDiagram
     participant S as TimerService
     participant C as 할 일 캐시
     participant DB as SQLite
-    U->>W: Ctrl+Alt+F
+    U->>W: Ctrl+Alt+백틱
     W->>C: 오늘(+기한 지난) 목록
     C-->>W: 캐시 즉시 반환 (백그라운드 갱신)
     W-->>U: 선택 팝업 (정렬·구분선)
@@ -355,7 +355,7 @@ sequenceDiagram
     participant DB as SQLite
     participant N as 네트워크 스레드
     participant TD as Todoist
-    U->>W: Ctrl+Alt+S
+    U->>W: Ctrl+Alt+2
     W->>S: Stop
     S->>DB: 열린 일시정지 닫기, ended_at
     alt 일시정지 제외 1분 미만
@@ -464,9 +464,9 @@ flowchart TB
 autostart = true
 
 [hotkeys]
-start = "Ctrl+Alt+F"
-pause_resume = "Ctrl+Alt+P"
-stop = "Ctrl+Alt+S"
+start = "Ctrl+Alt+`"
+pause_resume = "Ctrl+Alt+1"
+stop = "Ctrl+Alt+2"
 
 [timer]
 idle_pause_minutes = 10        # 0 = 사용 안 함
