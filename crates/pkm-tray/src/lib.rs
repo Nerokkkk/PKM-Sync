@@ -3,6 +3,7 @@
 
 pub mod hotkey;
 pub mod toast_policy;
+pub mod token_settings;
 pub mod tooltip;
 pub mod ui_state;
 
