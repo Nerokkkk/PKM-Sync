@@ -125,6 +125,8 @@ fn load_idle_after_confirm_discard_and_short_stop() {
             (TimerEvent::Discard, 3010),
             (TimerEvent::Start(stored_task("C")), 4000),
             (TimerEvent::Stop, 4030),
+            // 작업 카드 20: 30초 세션도 확인 팝업을 거친다. 저장 안 하고 종료로 답한다.
+            (TimerEvent::Discard, 4035),
         ],
     );
     assert_eq!(s, State::Idle);

@@ -29,7 +29,7 @@
 - **순수 로직**(상태 기계, 시간 계산, 정렬, 회고 일정)은 `focus-timer`·`pkm-core`에 두고, **윈도우 의존 코드**는 새 바이너리 크레이트 `pkm-tray`에만 둡니다. 그래서 핵심 로직은 리눅스 CI에서도 테스트됩니다.
 - 모든 입력(단축키, 잠금, 무입력, 종료)은 `TimerEvent`로 바뀌어 **하나의 명령 채널**로 상태 기계에 들어갑니다. 상태 기계는 시계를 주입받아 결정적으로 동작합니다.
 - 상태 전이마다 SQLite에 저장하고, Todoist 댓글은 **outbox** 테이블을 거쳐 전송합니다. 행마다 요청 ID가 있고, 재시도 전 댓글 조회로 중복을 막습니다(Todoist는 요청 ID 헤더를 무시함).
-- 일시정지를 뺀 시간이 1분 미만인 세션은 상태 기계가 자동으로 버립니다(`Discard`). 확인 팝업 버튼은 [기록] [수정] [버리기]입니다.
+- 종료하면 길이와 상관없이 확인 팝업을 거칩니다(2026-12-07 Master 요청). 일시정지를 뺀 시간이 1분 미만이면 팝업 버튼이 [수정] [저장 안 하고 종료] [취소]이고, 1분 이상이면 [기록] [수정] [버리기] [취소]입니다.
 
 ## 2. 크레이트·모듈 구조
 
@@ -120,12 +120,11 @@ stateDiagram-v2
     Idle --> Running: Start(task)
     Running --> Paused: Pause(수동) / AutoPause(잠금·보호기·절전·무입력)
     Paused --> Running: Resume
-    Running --> Confirming: Stop (1분 이상)
+    Running --> Confirming: Stop
     Running --> Confirming: StopAndStart(새 할 일 보관)
     Paused --> Confirming: StopAndStart(새 할 일 보관)
-    Paused --> Confirming: Stop (1분 이상)
-    Running --> Idle: Stop (1분 미만) 자동 버림
-    Paused --> Idle: Stop (1분 미만) 자동 버림
+    Paused --> Confirming: Stop
+    Confirming --> Running: Cancel → 같은 세션 이어서 (일시정지 중 종료였으면 Paused)
     Running --> Closed: Shutdown(시각)
     Paused --> Closed: Shutdown(시각)
     Closed --> Confirming: 다음 실행 시 복구 (1분 이상)
@@ -140,13 +139,12 @@ stateDiagram-v2
 | Idle | Start(task) | Running | 세션 생성, `active_session` 기록 |
 | Running/Paused | Start(other) | (변화 없음) | 선택 팝업에서 새 할 일을 고른 경우. "현재 작업을 종료하고 [새 할 일]을 시작할까요?" 질문. [아니오]면 그대로 |
 | Running/Paused | StopAndStart(other) | Confirming (`next = other`) | 위 질문에 [예]. Stop과 같이 `end_at` 기록(열린 일시정지 구간 닫기) 후 확인 팝업. **다음에 시작할 할 일 `other`를 Confirming 상태가 들고 있음** |
-| Running/Paused | StopAndStart(other), 일시정지 제외 60초 미만 | Running (`other`) | 현재 세션 자동 버림 후 바로 새 세션 시작 |
 | Running | Pause / AutoPause(reason, at) | Paused | `pauses` 행 추가. 무입력이면 `at` = max(마지막 입력, 세션 시작, 직전 재개)로 **제한**해 소급 (그 앞으로 가지 않음). AutoPause면 지속 알림 |
 | Paused | AutoPause | Paused | 무시 |
 | Paused | Unlock / ScreenSaverEnd | Paused | "일시정지 중: [할 일]" 지속 알림 |
 | Paused | Resume | Running | `pauses.end_at` 기록 |
-| Running/Paused | Stop | Confirming | 열린 일시정지 구간을 `at`으로 닫고 `end_at` 기록. 일시정지를 뺀 시간 ≥ 60초면 확인 팝업 [기록] [수정] [버리기] |
-| Running/Paused | Stop (일시정지 제외 60초 미만) | Idle | 자동 버림: `status=discarded`, outbox 없음, 짧은 알림 "1분 미만이라 기록하지 않았습니다" |
+| Running/Paused | Stop | Confirming | 열린 일시정지 구간을 `at`으로 닫고 `end_at` 기록. 확인 팝업. 일시정지를 뺀 시간이 60초 이상이면 [기록] [수정] [버리기] [취소], 60초 미만이면 [수정] [저장 안 하고 종료] [취소] |
+| Confirming | Cancel | Running (일시정지 중 종료였으면 Paused) | `ended_at` 지움, `active_session` 복원. 보관한 `next`는 버림 |
 | Running | Shutdown(at) | Closed | `end_at = at`, `status=auto_closed` |
 | Paused | Shutdown(at) | Closed | `end_at = 일시정지 시작 시각`, **열린 `pauses` 행도 같은 시각으로 닫음**, `status=auto_closed` (정전 복구와 같은 규칙) |
 | Closed | 다음 실행 시 복구 | Confirming | 일시정지 제외 60초 이상이면 복구 확인 팝업 |
@@ -358,11 +356,18 @@ sequenceDiagram
     U->>W: Ctrl+Alt+2
     W->>S: Stop
     S->>DB: 열린 일시정지 닫기, ended_at
+    S->>DB: status=confirming
     alt 일시정지 제외 1분 미만
-        S->>DB: status=discarded (outbox 없음)
-        S-->>W: 짧은 알림 "1분 미만이라 기록하지 않았습니다"
+        S-->>W: 확인 팝업 "작업시간이 1분 미만입니다" 수정, 저장 안 하고 종료, 취소
+        alt 수정
+            U->>W: [수정] → 분 입력 → [기록]
+            W->>S: Confirm(입력값, complete)
+        else 저장 안 하고 종료
+            U->>W: [저장 안 하고 종료]
+            W->>S: Discard
+            S->>DB: status=discarded (outbox 없음)
+        end
     else 1분 이상
-        S->>DB: status=confirming
         S-->>W: 확인 팝업 "실제 작업시간 100분 기록할까요?" 기록 수정 버리기
         alt 기록
             U->>W: [기록] (+완료 체크 여부)
@@ -524,14 +529,14 @@ title_format = "TBD"
 |---|---|
 | `transition_*` | 표 4의 모든 전이와 무시되는 이벤트 |
 | `duration_excludes_pauses` | 일시정지 구간 차감 |
-| `rounding_rules` | 60초 미만은 버림(기록 안 함), 60초→1분, 89초→1분, 90초→2분 |
+| `rounding_rules` | 60초 미만은 확인 팝업으로 물음(복구된 세션은 버림), 60초→1분, 89초→1분, 90초→2분 |
 | `idle_pause_backdates` | 무입력 일시정지가 마지막 입력 시각으로 소급 |
 | `idle_backdate_clamped` | 마지막 입력이 세션 시작·직전 재개보다 앞서면 둘 중 늦은 시각으로 제한 (일시정지 시작 = 셋 중 가장 늦은 시각) |
 | `recovery_uses_heartbeat` | 진행 중 세션 → 하트비트로 마감 |
 | `recovery_when_paused` | 일시정지 중 강제 종료 → 일시정지 시작 시각으로 마감 |
 | `shutdown_closes_exactly` | Shutdown 이벤트 시각으로 마감 |
 | `transition_confirming_ignores_hotkeys` | Confirming 중 Start·Pause·Resume·Stop은 상태 변화 없이 `FocusConfirmDialog`만 |
-| `start_while_running_flow` | 진행 중 시작(다른 할 일) → 종료 질문 [예] → 확인 팝업 → [기록]·[버리기] 뒤 새 세션 시작. 1분 미만이면 확인 없이 바로 새 세션. [아니오]면 그대로 |
+| `start_while_running_flow` | 진행 중 시작(다른 할 일) → 종료 질문 [예] → 확인 팝업 → [기록]·[버리기] 뒤 새 세션 시작. 1분 미만이어도 1분 미만 확인 팝업을 거침. [아니오]면 그대로 |
 | `picker_dedup_today_overdue` | 오늘·기한 지난 목록에 같은 id가 있으면 한 번만, 오늘 목록에 표시 |
 | `todoist_list_pagination` | (`mockito`) 목록 응답이 여러 쪽이면 끝까지 받아 합침, 쪽 넘김이 없는 응답도 동일 동작 |
 | `picker_sort_and_divider` | 중요도→시각→가나다 정렬, 시각 동률·없음 처리, 구분선 위치 |
@@ -540,7 +545,7 @@ title_format = "TBD"
 | `outbox_no_duplicate_comment` | 서버는 성공했지만 응답이 유실된 뒤 재시도해도 댓글 1개 (재시도 전 댓글 조회 확인) |
 | `outbox_close_after_comment` | `close_task`는 같은 세션의 `comment` 성공 뒤에만 전송 |
 | `shutdown_while_paused_closes_pause` | 일시정지 중 종료 시 종료 시각 = 일시정지 시작 시각, 열린 구간이 닫혀 시간이 부풀거나 음수가 되지 않음 |
-| `discard_writes_no_comment` | [버리기]·1분 미만 자동 버림 시 outbox에 아무것도 추가되지 않고 `discarded`로 남음 |
+| `discard_writes_no_comment` | [버리기]·[저장 안 하고 종료]·복구의 1분 미만 자동 버림 시 outbox에 아무것도 추가되지 않고 `discarded`로 남음 |
 | `store_survives_kill_after_confirm` | 확정·outbox 추가 직후 강제 종료해도 다음 실행에 세션·outbox 유지 (`synchronous=FULL`) |
 | `retro_period_no_gap` | 연속한 두 회고 기간 사이에 빠지는 세션 없음 (경계 시각 세션은 한 기간에만) |
 | `retro_includes_late_confirmed` | 실행 때 미확정이던 세션은 "미확정 N건"으로만 표시되고, 확정 뒤 다음 리포트에 "늦게 확정"으로 포함. 두 리포트에 중복 집계되지 않음 (`retro_sessions`) |

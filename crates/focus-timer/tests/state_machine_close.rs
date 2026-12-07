@@ -83,10 +83,10 @@ fn transition_paused_stop_closes_open_pause() {
     assert_eq!(confirm_request(&fx).minutes, 15);
 }
 
-// ---- 표: Running/Paused + Stop (60초 미만) → Idle, 자동 버림 (기준 3) ----
+// ---- 표: Running/Paused + Stop (60초 미만) → Confirming, "1분 미만" 확인 팝업 (작업 카드 20, Master 결정으로 명세 변경) ----
 
 #[test]
-fn transition_stop_under_60_seconds_auto_discards() {
+fn transition_stop_under_60_seconds_asks_instead_of_discarding() {
     let cases = [
         (running(), 59, 59),
         // 0초 시작, 30초 일시정지, 500초 종료 → 30초
@@ -94,18 +94,17 @@ fn transition_stop_under_60_seconds_auto_discards() {
     ];
     for (s0, stop_at, secs) in cases {
         let (s, fx) = transition(&s0, TimerEvent::Stop, t(stop_at));
-        assert_eq!(s, State::Idle, "{fx:?}");
-        assert!(fx.contains(&Effect::AutoDiscarded {
-            active_seconds: secs
-        }));
-        assert!(fx.contains(&Effect::Notify {
+        assert!(matches!(s, State::Confirming(_)), "{fx:?}");
+        assert_eq!(confirm_request(&fx).active_seconds, secs);
+        assert!(
+            !has(&fx, |e| matches!(e, Effect::AutoDiscarded { .. })),
+            "{fx:?}"
+        );
+        assert!(!fx.contains(&Effect::Notify {
             notice: Notice::ShortSessionDiscarded,
             persistent: false
         }));
-        assert!(!has(&fx, |e| matches!(
-            e,
-            Effect::OpenConfirmDialog(_) | Effect::EnqueueOutbox(_)
-        )));
+        assert!(!has(&fx, |e| matches!(e, Effect::EnqueueOutbox(_))));
     }
 }
 
@@ -130,21 +129,24 @@ fn transition_stop_and_start_keeps_next_task() {
     }
 }
 
-// ---- 표: Running/Paused + StopAndStart(other) (60초 미만) → 버리고 Running(other) (기준 4) ----
+// ---- 표: Running/Paused + StopAndStart(other) (60초 미만) → Confirming(next), "1분 미만" 확인 팝업 (작업 카드 20) ----
 
 #[test]
-fn transition_stop_and_start_under_60_starts_other_now() {
+fn transition_stop_and_start_under_60_asks_and_keeps_next() {
     let (s, fx) = transition(&running(), TimerEvent::StopAndStart(task("B")), t(40));
-    assert!(is_running_with(&s, "B"), "{s:?}");
-    if let State::Running(sess) = &s {
-        assert_eq!(sess.started_at, t(40));
+    match &s {
+        State::Confirming(p) => {
+            assert_eq!(p.session.task.id, "A");
+            assert_eq!(p.next, Some(task("B")));
+        }
+        other => panic!("Confirming이 아님: {other:?}"),
     }
-    assert!(fx.contains(&Effect::AutoDiscarded { active_seconds: 40 }));
-    assert!(fx.contains(&Effect::SessionStarted {
-        task: task("B"),
-        started_at: t(40),
-    }));
-    assert!(!has(&fx, |e| matches!(e, Effect::OpenConfirmDialog(_))));
+    assert!(!has(&fx, |e| matches!(e, Effect::AutoDiscarded { .. })));
+    assert!(
+        !has(&fx, |e| matches!(e, Effect::SessionStarted { .. })),
+        "확인 전에 새 세션을 시작함"
+    );
+    assert_eq!(confirm_request(&fx).active_seconds, 40);
 }
 
 // ---- 표: Confirming + Confirm → Idle, 확정 + 대기열 (기준 6) ----

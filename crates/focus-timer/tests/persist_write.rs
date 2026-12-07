@@ -127,12 +127,14 @@ fn stop_while_paused_closes_open_pause_row() {
 }
 
 #[test]
-fn short_stop_writes_discarded() {
+fn short_stop_writes_confirming() {
+    // 작업 카드 20: 60초 미만도 자동 버림 없이 확인 대기로 기록한다.
     let mut d = db();
     let s = start_a(&mut d);
     step(&mut d, &s, TimerEvent::Stop, 40);
     let row = only_session(&d.store);
-    assert_eq!(row.status, "discarded");
+    assert_eq!(row.status, "confirming");
+    assert_eq!(row.computed_seconds, 40);
     assert_eq!(active(&d.store), None);
     assert!(outbox(&d.store).is_empty());
 }
@@ -166,10 +168,15 @@ fn shutdown_while_running_writes_event_time() {
 }
 
 #[test]
-fn short_stop_and_start_discards_then_starts_new_running_session() {
+fn short_stop_and_start_waits_for_answer_then_starts_new_session() {
+    // 작업 카드 20: 60초 미만이어도 먼저 묻는다. 버리기로 답하면 그때 새 세션을 시작한다.
     let mut d = db();
     let s = start_a(&mut d);
-    step(&mut d, &s, TimerEvent::StopAndStart(stored_task("B")), 40);
+    let s = step(&mut d, &s, TimerEvent::StopAndStart(stored_task("B")), 40);
+    let all = sessions(&d.store);
+    assert_eq!(all.len(), 1, "답하기 전에 새 세션이 생김: {all:?}");
+    assert_eq!(all[0].status, "confirming");
+    step(&mut d, &s, TimerEvent::Discard, 45);
     let all = sessions(&d.store);
     assert_eq!(all.len(), 2, "{all:?}");
     assert_eq!(
@@ -180,10 +187,8 @@ fn short_stop_and_start_discards_then_starts_new_running_session() {
         (all[1].task_id.as_str(), all[1].status.as_str()),
         ("B", "running")
     );
-    assert_eq!(active(&d.store), Some((all[1].id, t(40))));
+    assert_eq!(active(&d.store), Some((all[1].id, t(45))));
 }
-
-// ---- 기준 4: Confirmed + EnqueueOutbox / Discarded ----
 
 #[test]
 fn confirm_writes_minutes_and_outbox_rows() {
@@ -315,8 +320,10 @@ fn failed_start_leaves_no_session() {
 
 #[test]
 fn failed_short_stop_and_start_rolls_back_discard_too() {
+    // 작업 카드 20: 짧은 세션도 확인 팝업을 거치므로, 버리기 답과 새 세션 시작이 한 트랜잭션이어야 한다.
     let mut d = db();
     let s = start_a(&mut d);
+    let s = step(&mut d, &s, TimerEvent::StopAndStart(stored_task("B")), 40);
     // 새 세션 INSERT만 실패하게 만든다 (B).
     d.store
         .conn()
@@ -325,11 +332,11 @@ fn failed_short_stop_and_start_rolls_back_discard_too() {
              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
-    let (_, fx) = transition(&s, TimerEvent::StopAndStart(stored_task("B")), t(40));
-    assert!(apply(&mut d.store, &fx, t(40)).is_err());
+    let (_, fx) = transition(&s, TimerEvent::Discard, t(45));
+    assert!(apply(&mut d.store, &fx, t(45)).is_err());
     let row = only_session(&d.store);
-    assert_eq!(row.status, "running", "A의 버림이 남음");
-    assert_eq!(active(&d.store), Some((row.id, t(0))));
+    assert_eq!(row.status, "confirming", "A의 버림이 남음");
+    assert_eq!(active(&d.store), None);
 }
 
 // ---- 기준 6: heartbeat ----
