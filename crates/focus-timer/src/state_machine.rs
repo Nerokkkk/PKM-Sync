@@ -5,7 +5,9 @@
 use chrono::{DateTime, Utc};
 use pkm_core::source::Task;
 
-use crate::duration_calc::{close_session, idle_pause_start, CloseReason, Closed, Outcome, Pause};
+use crate::duration_calc::{
+    close_session, idle_pause_start, to_minutes, CloseReason, Closed, Pause,
+};
 
 /// 일시정지 이유 (`pauses.reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +91,7 @@ pub enum TimerEvent {
 pub enum Notice {
     /// "진행 중인 작업 없음".
     NoActiveSession,
-    /// "1분 미만이라 기록하지 않았습니다".
+    /// "1분 미만이라 기록하지 않았습니다". 작업 카드 20 뒤로 상태 기계는 내지 않는다(종료는 항상 팝업).
     ShortSessionDiscarded,
     /// 자동 일시정지됨.
     AutoPaused {
@@ -150,7 +152,7 @@ pub enum Effect {
         pauses: Vec<Pause>,
         active_seconds: i64,
     },
-    /// 60초 미만 자동 버림: `status=discarded`, outbox 없음.
+    /// 자동 버림: `status=discarded`, outbox 없음. 작업 카드 20 뒤로 상태 기계는 내지 않는다.
     AutoDiscarded {
         active_seconds: i64,
     },
@@ -339,51 +341,38 @@ fn calc_stop(session: &Session, now: DateTime<Utc>) -> Closed {
     )
 }
 
-/// 종료. 일시정지를 뺀 시간이 60초 미만이면 자동 버림, 아니면 확인 팝업.
-/// `next`는 종료 뒤 시작할 할 일(`StopAndStart`)이다.
+/// 종료. 길이와 상관없이 확인 팝업을 띄운다. 1분 미만도 자동으로 버리지 않고 팝업이 묻는다(작업 카드 20).
+/// `next`는 확인 뒤 시작할 할 일(`StopAndStart`)이다.
 fn stop(session: &Session, now: DateTime<Utc>, next: Option<Task>) -> Step {
     let closed = calc_stop(session, now);
-    let mut effects = vec![Effect::SessionEnded {
+    // 1분 미만이면 1분이 된다 (팝업의 [수정] 미리 채움 값).
+    let minutes = to_minutes(closed.active_seconds);
+    let effects = vec![
+        Effect::SessionEnded {
+            ended_at: closed.end,
+            pauses: closed.pauses.clone(),
+            active_seconds: closed.active_seconds,
+        },
+        Effect::OpenConfirmDialog(ConfirmRequest {
+            task: session.task.clone(),
+            active_seconds: closed.active_seconds,
+            minutes,
+            is_recurring: session.task.due.as_ref().is_some_and(|d| d.is_recurring),
+            next: next.clone(),
+        }),
+    ];
+    let pending = Pending {
+        session: Session {
+            pauses: closed.pauses,
+            ..session.clone()
+        },
         ended_at: closed.end,
-        pauses: closed.pauses.clone(),
         active_seconds: closed.active_seconds,
-    }];
-    match closed.outcome {
-        Outcome::AutoDiscard => {
-            effects.push(Effect::AutoDiscarded {
-                active_seconds: closed.active_seconds,
-            });
-            effects.push(notify(Notice::ShortSessionDiscarded, false));
-            let Some(task) = next else {
-                return (State::Idle, effects);
-            };
-            let (state, started) = start_session(task, now);
-            effects.extend(started);
-            (state, effects)
-        }
-        Outcome::Record { minutes } => {
-            let ended_session = Session {
-                pauses: closed.pauses,
-                ..session.clone()
-            };
-            effects.push(Effect::OpenConfirmDialog(ConfirmRequest {
-                task: session.task.clone(),
-                active_seconds: closed.active_seconds,
-                minutes,
-                is_recurring: session.task.due.as_ref().is_some_and(|d| d.is_recurring),
-                next: next.clone(),
-            }));
-            let pending = Pending {
-                session: ended_session,
-                ended_at: closed.end,
-                active_seconds: closed.active_seconds,
-                minutes,
-                next,
-                was_paused: session.pauses.iter().any(|p| p.end.is_none()),
-            };
-            (State::Confirming(pending), effects)
-        }
-    }
+        minutes,
+        next,
+        was_paused: session.pauses.iter().any(|p| p.end.is_none()),
+    };
+    (State::Confirming(pending), effects)
 }
 
 /// 윈도우·프로그램 종료. 일시정지 중이면 마감은 일시정지 시작 시각이다.

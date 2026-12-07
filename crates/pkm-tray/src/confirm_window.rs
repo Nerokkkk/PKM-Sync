@@ -6,7 +6,7 @@ use eframe::egui::{self, Key, Modifiers, ViewportBuilder, ViewportCommand, Viewp
 
 use focus_timer::state_machine::TimerEvent;
 
-use crate::confirm_state::ConfirmDialog;
+use crate::confirm_state::{ConfirmButton, ConfirmDialog};
 use crate::screen::SwitchQuestion;
 use crate::timer_worker::{WorkerRequest, WorkerSender};
 
@@ -23,9 +23,11 @@ pub fn show_confirm(
     worker: &WorkerSender,
 ) -> bool {
     let id = ViewportId::from_hash_of("confirm");
+    // 1분 미만 질문은 길어 몇 줄로 접히므로 창을 높인다.
+    let height = if dialog.is_short() { 290.0 } else { 230.0 };
     let builder = ViewportBuilder::default()
         .with_title("기록 확인")
-        .with_inner_size([440.0, 230.0])
+        .with_inner_size([440.0, height])
         .with_always_on_top();
     let mut sent = false;
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
@@ -83,7 +85,7 @@ fn draw_edit(ui: &mut egui::Ui, dialog: &mut ConfirmDialog, error: &mut Option<S
     }
 }
 
-/// [기록] [수정] [버리기] [취소]. 누른 버튼이 보낼 이벤트를 돌려준다.
+/// 팝업 상태가 정한 버튼들을 그린다. 누른 버튼이 보낼 이벤트를 돌려준다.
 /// [기록]은 Enter와 같은 경로라 수정한 분을 쓰고, 잘못된 입력이면 안내만 남기고 아무것도 보내지 않는다.
 fn draw_buttons(
     ui: &mut egui::Ui,
@@ -92,17 +94,20 @@ fn draw_buttons(
 ) -> Option<TimerEvent> {
     let mut event = None;
     ui.horizontal(|ui| {
-        if ui.button("기록").clicked() {
-            event = record_event(dialog, error);
-        }
-        if ui.button("수정").clicked() {
-            dialog.start_edit();
-        }
-        if ui.button("버리기").clicked() {
-            event = Some(dialog.discard());
-        }
-        if ui.button("취소").clicked() {
-            event = Some(dialog.cancel());
+        for button in dialog.buttons() {
+            if !ui.button(dialog.button_label(button)).clicked() {
+                continue;
+            }
+            match button {
+                ConfirmButton::Record => event = record_event(dialog, error),
+                ConfirmButton::Edit => {
+                    dialog.start_edit();
+                    // 안내가 남아 있으면 입력칸이 포커스를 받지 못한다.
+                    *error = None;
+                }
+                ConfirmButton::Discard => event = Some(dialog.discard()),
+                ConfirmButton::Cancel => event = Some(dialog.cancel()),
+            }
         }
     });
     event
