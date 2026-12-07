@@ -139,6 +139,15 @@ pub fn pending_count(store: &Store) -> rusqlite::Result<i64> {
         .query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))
 }
 
+/// 세션의 할 일 제목 (404로 포기한 기록을 알릴 때 쓴다).
+pub fn session_title(store: &Store, session_id: i64) -> rusqlite::Result<String> {
+    store.conn().query_row(
+        "SELECT task_title FROM sessions WHERE id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )
+}
+
 struct Row {
     id: i64,
     session_id: i64,

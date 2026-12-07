@@ -3054,6 +3054,7 @@ dependencies = [
  "eframe",
  "focus-timer",
  "pkm-core",
+ "rusqlite",
  "tauri-winrt-notification",
  "tempfile",
  "toml",

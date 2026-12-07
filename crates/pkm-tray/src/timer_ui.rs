@@ -43,9 +43,14 @@ pub struct TimerUi {
 impl TimerUi {
     /// 서비스를 워커 스레드로 옮기고 1초 깨우기 스레드를 시작한다.
     /// 반환값의 `WorkerSender`는 UI 스레드의 팝업들이 선택 결과를 보내는 데 쓴다.
-    pub fn start(service: TimerService, startup: Vec<UiRequest>) -> (Self, WorkerSender) {
+    /// `recorded`는 [기록]이 성공할 때마다 워커 스레드에서 부른다.
+    pub fn start(
+        service: TimerService,
+        startup: Vec<UiRequest>,
+        recorded: impl Fn() + Send + 'static,
+    ) -> (Self, WorkerSender) {
         let status = service.status();
-        let worker = TimerWorker::spawn_with_notify(service, wake);
+        let worker = TimerWorker::spawn_with_hooks(service, wake, recorded);
         let sender = worker.sender();
         let stop_ticker = Arc::new(AtomicBool::new(false));
         let stop = stop_ticker.clone();

@@ -9,6 +9,7 @@ use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
 use focus_timer::task_cache::TaskCache;
 use pkm_core::source::todoist::TodoistClient;
 
+use crate::comment_sender::{SenderSignal, SignalHandle};
 use crate::log::log;
 use crate::token_form::TokenForm;
 use crate::token_settings::{check_connection, credential_store, ConnectionCheck};
@@ -29,17 +30,19 @@ fn clear_undo_history(ctx: &egui::Context) {
 /// 열려 있는 토큰 입력 창 하나.
 pub struct TokenWindow {
     cache: Arc<TaskCache>,
+    sender: SignalHandle,
     form: TokenForm,
     tx: Sender<(u64, ConnectionCheck)>,
     rx: Receiver<(u64, ConnectionCheck)>,
 }
 
 impl TokenWindow {
-    /// `cache`는 새 토큰을 저장했을 때 다시 불러오게 알리는 데 쓴다.
-    pub fn new(cache: Arc<TaskCache>) -> Self {
+    /// `cache`와 `sender`는 새 토큰을 저장했을 때 다시 불러오고 밀린 기록을 보내게 알리는 데 쓴다.
+    pub fn new(cache: Arc<TaskCache>, sender: SignalHandle) -> Self {
         let (tx, rx) = channel();
         Self {
             cache,
+            sender,
             form: TokenForm::default(),
             tx,
             rx,
@@ -90,6 +93,7 @@ impl TokenWindow {
             if ui.button("저장").clicked() && self.form.save(&credential_store()) {
                 log("토큰 저장: 성공");
                 self.cache.token_changed();
+                self.sender.signal(SenderSignal::TokenSaved);
                 clear_undo_history(ui.ctx());
             }
             if ui
