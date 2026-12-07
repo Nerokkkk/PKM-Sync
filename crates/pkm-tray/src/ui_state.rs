@@ -5,6 +5,7 @@ use std::sync::mpsc::Receiver;
 use focus_timer::service::TimerStatus;
 
 use crate::confirm_state::ConfirmDialog;
+use crate::pause_gate::NoticeTag;
 use crate::screen::SwitchQuestion;
 
 /// 창을 닫은 뒤 egui가 닫힌 창을 정리하도록 더 그려야 하는 횟수.
@@ -25,6 +26,12 @@ pub enum UiCommand {
     Fallback {
         title: String,
         text: String,
+    },
+    /// 대체 창과 같고, 닫으면 번호표에 알린다 (일시정지·재개 알림).
+    TrackedFallback {
+        title: String,
+        text: String,
+        tag: NoticeTag,
     },
     /// 워커가 알린 타이머 상태. 확인 팝업은 상태가 Confirming을 벗어날 때 닫는다 (PR #16 리뷰 지적 3).
     Status(TimerStatus),
@@ -52,6 +59,8 @@ pub struct FallbackWindow {
     pub id: u64,
     pub title: String,
     pub text: String,
+    /// 닫을 때 알릴 번호표 (일시정지·재개 알림만).
+    pub tag: Option<NoticeTag>,
 }
 
 #[derive(Debug, Default)]
@@ -108,14 +117,9 @@ impl UiState {
                 self.focus_switch = true;
                 Applied::SwitchAsked
             }
-            UiCommand::Fallback { title, text } => {
-                self.next_id += 1;
-                self.fallbacks.push(FallbackWindow {
-                    id: self.next_id,
-                    title: title.clone(),
-                    text,
-                });
-                Applied::FallbackOpened(title)
+            UiCommand::Fallback { title, text } => self.open_fallback(title, text, None),
+            UiCommand::TrackedFallback { title, text, tag } => {
+                self.open_fallback(title, text, Some(tag))
             }
             UiCommand::Status(status) => {
                 // 확인 팝업은 [기록]·[버리기]가 받아들여져 상태가 확인 대기를 벗어날 때 닫는다.
@@ -130,6 +134,17 @@ impl UiState {
                 Applied::QuitRequested
             }
         }
+    }
+
+    fn open_fallback(&mut self, title: String, text: String, tag: Option<NoticeTag>) -> Applied {
+        self.next_id += 1;
+        self.fallbacks.push(FallbackWindow {
+            id: self.next_id,
+            title: title.clone(),
+            text,
+            tag,
+        });
+        Applied::FallbackOpened(title)
     }
 
     /// 채널에 밀려 있는 명령을 도착한 순서대로 모두 처리한다.
@@ -168,6 +183,14 @@ impl UiState {
     }
 
     pub fn close_fallbacks(&mut self, ids: &[u64]) {
+        for tag in self
+            .fallbacks
+            .iter()
+            .filter(|w| ids.contains(&w.id))
+            .filter_map(|w| w.tag.as_ref())
+        {
+            tag.close();
+        }
         self.fallbacks.retain(|w| !ids.contains(&w.id));
     }
 

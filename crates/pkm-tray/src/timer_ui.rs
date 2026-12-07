@@ -14,7 +14,10 @@ use crate::hotkey::HotkeyAction;
 use crate::log::{log, log_event};
 use crate::notice_throttle::{NoticeThrottle, DEFAULT_WINDOW};
 use crate::notify::{self, ToastKind};
-use crate::screen::{has_resume_button, timer_tooltip, to_screen, ScreenCommand};
+use crate::pause_gate::TrackedPauseGate;
+use crate::screen::{
+    has_resume_button, is_pause_resume_notice, timer_tooltip, to_screen, ScreenCommand,
+};
 use crate::timer_worker::{TimerWorker, WorkerRequest, WorkerSender};
 use crate::ui::UiHandle;
 use crate::win_events::wake;
@@ -33,6 +36,8 @@ pub struct TimerUi {
     stop_ticker: Arc<AtomicBool>,
     /// 같은 일반 알림이 5초 안에 겹쳐 뜨지 않게 한다. 지속 알림은 거르지 않는다.
     throttle: NoticeThrottle,
+    /// 일시정지/재개 단축키 잠금. 그 알림이 닫히거나 10초가 지나면 풀린다.
+    pause_gate: TrackedPauseGate,
 }
 
 impl TimerUi {
@@ -62,12 +67,13 @@ impl TimerUi {
             startup,
             stop_ticker,
             throttle: NoticeThrottle::new(DEFAULT_WINDOW),
+            pause_gate: TrackedPauseGate::default(),
         };
         (ui, sender)
     }
 
     /// 단축키 하나를 처리한다.
-    pub fn on_hotkey(&self, ui: &UiHandle, action: HotkeyAction) {
+    pub fn on_hotkey(&mut self, ui: &UiHandle, action: HotkeyAction) {
         log_event(format!("단축키: {}", action.label()));
         match action {
             HotkeyAction::Start => {
@@ -78,12 +84,27 @@ impl TimerUi {
                     ui.open_picker();
                 }
             }
-            HotkeyAction::PauseResume => self.send(match self.status {
-                TimerStatus::Paused { .. } => TimerEvent::Resume,
-                _ => TimerEvent::Pause,
-            }),
+            HotkeyAction::PauseResume => self.pause_or_resume(),
             HotkeyAction::Stop => self.send(TimerEvent::Stop),
         }
+    }
+
+    /// 일시정지·재개를 실제로 보낼 때만 잠근다. 대기·확인 대기에서는 일시정지·재개 알림이 뜨지 않으므로
+    /// 잠그지 않는다 ("진행 중인 작업 없음"의 반복은 알림 반복 제한이 막는다).
+    fn pause_or_resume(&mut self) {
+        let event = match self.status {
+            TimerStatus::Paused { .. } => TimerEvent::Resume,
+            _ => TimerEvent::Pause,
+        };
+        let toggles = matches!(
+            self.status,
+            TimerStatus::Running { .. } | TimerStatus::Paused { .. }
+        );
+        if toggles && !self.pause_gate.press(Utc::now()) {
+            log_event("일시정지/재개 단축키 잠김: 무시");
+            return;
+        }
+        self.send(event);
     }
 
     fn send(&self, event: TimerEvent) {
@@ -121,10 +142,13 @@ impl TimerUi {
     fn apply(&mut self, ui: &UiHandle, request: UiRequest) {
         // [재개] 버튼은 일시정지를 알리는 지속 알림에만 달린다 (다른 지속 알림에서는 할 일이 없다).
         let resumable = has_resume_button(&request);
+        // 일시정지·재개 알림은 닫힘을 알아야 하고, 잠금이 반복을 막으므로 반복 제한을 거치지 않는다.
+        let tracked = is_pause_resume_notice(&request);
         for command in to_screen(request) {
             match command {
                 ScreenCommand::Toast { text, persistent } => {
                     let kind = match (persistent, resumable) {
+                        (false, _) if tracked => ToastKind::Tracked(self.pause_gate.tag()),
                         (false, _) => ToastKind::Plain,
                         (true, true) => ToastKind::PersistentResumable(self.worker.sender()),
                         (true, false) => ToastKind::Persistent,

@@ -10,6 +10,7 @@ use windows::core::HSTRING;
 use windows::UI::Notifications::{NotificationSetting, ToastNotificationManager};
 
 use crate::log::{display_path, log, log_event};
+use crate::pause_gate::NoticeTag;
 use crate::shortcut::{self, ComGuard};
 use crate::timer_worker::{WorkerRequest, WorkerSender};
 use crate::toast_policy::{
@@ -49,6 +50,8 @@ pub fn prepare() {
 pub enum ToastKind {
     /// 잠깐 보이는 일반 알림 (버튼 없음).
     Plain,
+    /// 일반 알림이고, 닫히면(닫기·시간 초과·숨김) 번호표에 알린다 (일시정지·재개 알림).
+    Tracked(NoticeTag),
     /// 닫을 때까지 남는 알림. 버튼은 닫기뿐인 [확인].
     Persistent,
     /// 일시정지를 알리는 지속 알림. [재개]를 누르면 `Resume`을 보낸다.
@@ -79,7 +82,7 @@ pub fn show_toast(ui: &UiHandle, title: &str, text: &str, kind: ToastKind) {
                     kind,
                 );
             } else {
-                fall_back(&ui.remote(), title, text, &failure.reason);
+                fall_back(&ui.remote(), title, text, &kind, &failure.reason);
             }
         }
     }
@@ -130,13 +133,16 @@ fn retry_loop(
             Err(next) => failure = next,
         }
     }
-    fall_back(ui, title, text, &failure.reason);
+    fall_back(ui, title, text, kind, &failure.reason);
 }
 
-fn fall_back(ui: &UiRemote, title: &str, text: &str, reason: &str) {
+fn fall_back(ui: &UiRemote, title: &str, text: &str, kind: &ToastKind, reason: &str) {
     log_event(format!("토스트 실패, 대체 창 사용: {title}"));
     log(format!("토스트 실패 이유: {reason}"));
-    ui.show_fallback(title, text);
+    match kind {
+        ToastKind::Tracked(tag) => ui.show_tracked_fallback(title, text, tag.clone()),
+        _ => ui.show_fallback(title, text),
+    }
 }
 
 /// 토스트를 못 띄운 이유. 표시 호출 실패만 다시 시도할 가치가 있다.
@@ -173,7 +179,7 @@ fn try_toast(title: &str, text: &str, kind: &ToastKind) -> Result<(), ToastError
     let mut toast = Toast::new(AUMID);
     toast = toast.title(title).text1(text);
     let resumer = match kind {
-        ToastKind::Plain => None,
+        ToastKind::Plain | ToastKind::Tracked(_) => None,
         ToastKind::Persistent => {
             toast = toast.scenario(Scenario::Reminder).add_button("확인", "ok");
             None
@@ -186,8 +192,17 @@ fn try_toast(title: &str, text: &str, kind: &ToastKind) -> Result<(), ToastError
             Some(sender.clone())
         }
     };
+    let tag = match kind {
+        ToastKind::Tracked(tag) => Some(tag.clone()),
+        _ => None,
+    };
+    // 본문을 눌러 닫으면 닫힘 이벤트 대신 누름 이벤트가 온다.
+    let clicked_tag = tag.clone();
     toast
         .on_activated(move |action| {
+            if let Some(tag) = &clicked_tag {
+                tag.close();
+            }
             log(format!(
                 "토스트 버튼: {}",
                 action.as_deref().unwrap_or("(본문 클릭)")
@@ -203,7 +218,10 @@ fn try_toast(title: &str, text: &str, kind: &ToastKind) -> Result<(), ToastError
             }
             Ok(())
         })
-        .on_dismissed(|reason| {
+        .on_dismissed(move |reason| {
+            if let Some(tag) = &tag {
+                tag.close();
+            }
             let name = match reason {
                 Some(ToastDismissalReason::UserCanceled) => "사용자가 닫음",
                 Some(ToastDismissalReason::ApplicationHidden) => "프로그램이 숨김",

@@ -18,6 +18,7 @@ use focus_timer::task_cache::TaskCache;
 use crate::confirm_state::ConfirmDialog;
 use crate::confirm_window::{show_confirm, show_switch};
 use crate::log::{log, log_event};
+use crate::pause_gate::NoticeTag;
 use crate::picker_window::{PickerOutcome, PickerWindow};
 use crate::screen::SwitchQuestion;
 use crate::timer_worker::{WorkerRequest, WorkerSender};
@@ -46,6 +47,15 @@ impl UiRemote {
                 ctx.request_repaint();
             }
         }
+    }
+
+    /// `show_fallback`과 같고, 창을 닫으면 번호표에 알린다.
+    pub fn show_tracked_fallback(&self, title: &str, text: &str, tag: NoticeTag) {
+        self.send(UiCommand::TrackedFallback {
+            title: title.to_string(),
+            text: text.to_string(),
+            tag,
+        });
     }
 
     /// 토스트를 못 띄웠을 때 같은 내용을 보여 주는 항상 위 창.

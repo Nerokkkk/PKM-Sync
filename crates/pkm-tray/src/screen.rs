@@ -86,6 +86,17 @@ pub fn has_resume_button(request: &UiRequest) -> bool {
     )
 }
 
+/// 일시정지·재개 상태 알림인지. 이 알림이 닫히면 일시정지/재개 단축키 잠금이 풀린다.
+pub fn is_pause_resume_notice(request: &UiRequest) -> bool {
+    matches!(
+        request,
+        UiRequest::ShowNotice {
+            notice: Notice::Paused { .. } | Notice::Resumed { .. },
+            persistent: false,
+        }
+    )
+}
+
 fn notice_text(notice: &Notice) -> String {
     match notice {
         Notice::NoActiveSession => "진행 중인 작업 없음".into(),
