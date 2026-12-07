@@ -3,19 +3,25 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 
+use focus_timer::service::TimerService;
+use focus_timer::task_cache::TaskCache;
+use pkm_core::clock::SystemClock;
 use pkm_core::config;
-use windows::core::BOOL;
+use pkm_core::store::Store;
+use windows::core::{BOOL, HSTRING};
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
 };
 
-use crate::hotkey::HotkeyAction;
 use crate::hotkeys::register_all;
-use crate::log::{config_file, display_path, log, log_event, log_file, open_log_file};
+use crate::log::{config_file, db_file, display_path, log, log_event, log_file, open_log_file};
 use crate::notify;
 use crate::single_instance::acquire_single_instance;
+use crate::startup_error;
+use crate::timer_ui::TimerUi;
 use crate::tray::{self, TrayCommand};
 use crate::ui;
 use crate::watcher;
@@ -44,8 +50,23 @@ pub fn run() -> i32 {
         }
         Err(e) => {
             log(format!("오류로 종료: {e}"));
+            show_error_box(&e);
             1
         }
+    }
+}
+
+/// 시작 실패를 메시지 상자로 알린다. 원인과 로그 위치(`%LOCALAPPDATA%` 표기)를 담는다.
+fn show_error_box(reason: &str) {
+    let log_location = log_file().map(|path| display_path(&path));
+    let text = startup_error::message(reason, log_location.as_deref());
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(startup_error::TITLE),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -56,7 +77,11 @@ fn run_loop() -> Result<(), String> {
     HIDDEN_WINDOW.store(win_events::to_raw(hwnd), Ordering::SeqCst);
     install_ctrl_c_handler();
 
-    let ui = ui::spawn();
+    // 타이머 서비스는 워커 스레드 하나에서만 돌고, 화면은 채널로만 요청한다.
+    let (service, startup) = open_timer_service()?;
+    let (mut timer, worker) = TimerUi::start(service, startup);
+    let cache = Arc::new(TaskCache::new(Arc::new(SystemClock)));
+    let ui = ui::spawn(cache, worker);
     notify::prepare();
     let mut tray = tray::create()?;
     let _screensaver = watcher::start();
@@ -90,10 +115,11 @@ fn run_loop() -> Result<(), String> {
         }
         for event in rx.try_iter() {
             match event {
-                AppEvent::Hotkey(action) => on_hotkey(&ui, action),
+                AppEvent::Hotkey(action) => timer.on_hotkey(&ui, action),
             }
         }
-        tray.refresh_tooltip();
+        timer.drain(&ui);
+        tray.refresh_tooltip(timer.tooltip().as_deref());
         for command in tray.poll() {
             match command {
                 TrayCommand::OpenLog => match open_log_file() {
@@ -114,14 +140,26 @@ fn run_loop() -> Result<(), String> {
             }
         }
     }
+    timer.quit();
     Ok(())
 }
 
-fn on_hotkey(ui: &ui::UiHandle, action: HotkeyAction) {
-    log_event(format!("단축키: {}", action.label()));
-    if action == HotkeyAction::Start {
-        ui.open_picker();
+/// 기록 DB(`%LOCALAPPDATA%\PKM Sync\pkm.db`)를 열고 타이머 서비스를 만든다(시작 점검 포함).
+fn open_timer_service() -> Result<(TimerService, Vec<focus_timer::service::UiRequest>), String> {
+    let path = db_file().ok_or("LOCALAPPDATA가 없어 기록 DB 위치를 정할 수 없음")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("기록 DB 폴더 만들기 실패: {e}"))?;
     }
+    // 라이브러리 오류에는 사용자 이름이 든 전체 경로가 들어 있어, 로그와 안내에는 `%LOCALAPPDATA%` 표기로 바꿔 싣는다.
+    let store = Store::open(&path).map_err(|e| {
+        let shown = e
+            .to_string()
+            .replace(&path.display().to_string(), &display_path(&path));
+        format!("기록 DB 열기 실패: {shown}")
+    })?;
+    log(format!("기록 DB: {}", display_path(&path)));
+    TimerService::open(store, Arc::new(SystemClock))
+        .map_err(|e| format!("타이머 시작 점검 실패: {e}"))
 }
 
 /// Ctrl+C·Ctrl+Break를 받으면 트레이 [끝내기]와 같이 숨김 창을 닫는다.

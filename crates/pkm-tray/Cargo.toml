@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 # 설정(단축키)을 읽는다.
 pkm-core = { path = "../pkm-core" }
+# 타이머 서비스·UI 요청 (작업 카드 14). 윈도우와 무관한 크레이트다.
+focus-timer = { path = "../focus-timer" }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 # 윈도우 전용 의존성은 여기에만 둔다 (트레이·창·egui·토스트).
@@ -45,3 +47,4 @@ tauri-winrt-notification = "0.8.1"
 
 [dev-dependencies]
 toml = "1.2.3"
+tempfile = "3.27.0"

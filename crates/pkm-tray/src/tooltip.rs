@@ -7,7 +7,7 @@ pub const BASE_TOOLTIP: &str = "PKM Sync 포커스 타이머 (시험)";
 /// 툴팁 최대 길이(UTF-16 단위). 윈도우 알림 영역 툴팁 한도.
 pub const MAX_TOOLTIP_UNITS: usize = 127;
 
-fn units(text: &str) -> usize {
+pub fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -29,7 +29,7 @@ pub fn build_tooltip(last: Option<(&str, &str)>) -> String {
 }
 
 /// `text`를 UTF-16 기준 `max` 단위 안으로 줄인다. 줄이면 끝에 `…`를 붙인다.
-fn shorten(text: &str, max: usize) -> String {
+pub fn shorten(text: &str, max: usize) -> String {
     if units(text) <= max {
         return text.to_string();
     }

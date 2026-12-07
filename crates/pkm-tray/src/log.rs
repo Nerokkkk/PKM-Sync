@@ -26,6 +26,12 @@ pub fn config_file() -> Option<PathBuf> {
     Some(PathBuf::from(base).join("PKM Sync").join("config.toml"))
 }
 
+/// 기록 DB 경로: `%LOCALAPPDATA%\PKM Sync\pkm.db`. `LOCALAPPDATA`가 없으면 `None`.
+pub fn db_file() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("PKM Sync").join("pkm.db"))
+}
+
 /// 사용자 계정 이름이 든 절대 경로를 로그에 그대로 남기지 않도록 환경 변수 이름 기준으로 줄여 쓴다.
 /// `roots`는 (표기, 폴더) 쌍이고 앞에서부터 처음 맞는 것을 쓴다. 어느 폴더에도 안 맞으면 파일 이름만 남긴다.
 pub fn redact_path(path: &Path, roots: &[(&str, &Path)]) -> String {

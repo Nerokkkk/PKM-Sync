@@ -6,6 +6,7 @@ pub const CRATE_NAME: &str = "focus-timer";
 
 pub mod duration_calc;
 pub mod persist;
+mod persist_reopen;
 pub mod picker;
 pub mod recovery;
 pub mod service;

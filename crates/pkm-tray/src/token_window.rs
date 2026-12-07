@@ -3,8 +3,10 @@
 //! 토큰은 로그·화면 문구·오류에 싣지 않는다. 동작은 `TokenForm`(순수 로직)이 맡고 이 파일은 그리기만 한다.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, ViewportId};
+use focus_timer::task_cache::TaskCache;
 use pkm_core::source::todoist::TodoistClient;
 
 use crate::log::log;
@@ -26,21 +28,18 @@ fn clear_undo_history(ctx: &egui::Context) {
 
 /// 열려 있는 토큰 입력 창 하나.
 pub struct TokenWindow {
+    cache: Arc<TaskCache>,
     form: TokenForm,
     tx: Sender<(u64, ConnectionCheck)>,
     rx: Receiver<(u64, ConnectionCheck)>,
 }
 
-impl Default for TokenWindow {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TokenWindow {
-    pub fn new() -> Self {
+    /// `cache`는 새 토큰을 저장했을 때 다시 불러오게 알리는 데 쓴다.
+    pub fn new(cache: Arc<TaskCache>) -> Self {
         let (tx, rx) = channel();
         Self {
+            cache,
             form: TokenForm::default(),
             tx,
             rx,
@@ -90,6 +89,7 @@ impl TokenWindow {
         ui.horizontal(|ui| {
             if ui.button("저장").clicked() && self.form.save(&credential_store()) {
                 log("토큰 저장: 성공");
+                self.cache.token_changed();
                 clear_undo_history(ui.ctx());
             }
             if ui

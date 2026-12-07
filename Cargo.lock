@@ -3052,8 +3052,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "eframe",
+ "focus-timer",
  "pkm-core",
  "tauri-winrt-notification",
+ "tempfile",
  "toml",
  "tray-icon",
  "windows 0.101.0",
