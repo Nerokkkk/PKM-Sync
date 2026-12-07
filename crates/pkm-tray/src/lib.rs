@@ -4,6 +4,7 @@
 pub mod confirm_state;
 pub mod hotkey;
 pub mod notice_throttle;
+pub mod pause_gate;
 pub mod picker_state;
 pub mod screen;
 pub mod startup_error;
