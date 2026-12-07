@@ -48,3 +48,4 @@ tauri-winrt-notification = "0.8.1"
 [dev-dependencies]
 toml = "1.2.3"
 tempfile = "3.27.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
