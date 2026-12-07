@@ -227,9 +227,19 @@ fn record_confirmed_signal_sends_immediately() {
 fn interval_sends_without_signal() {
     let s = setup(true);
     let sender = spawn(&s, Duration::from_millis(50));
+    // 시작 직후 회차(빈 대기열)가 끝난 뒤에 기록을 넣는다.
+    drain_for(&sender, Duration::from_millis(200));
     confirmed_record(&db(&s), &s.clock, "보고서");
+    let until = Instant::now() + WAIT;
+    while s.fake.add_calls.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        s.fake.add_calls.load(Ordering::SeqCst),
+        1,
+        "신호 없이 주기로 보내지 않음"
+    );
     events_until(&sender, |e| last_pending(e) == Some(0));
-    assert_eq!(s.fake.add_calls.load(Ordering::SeqCst), 1);
     sender.stop();
 }
 
@@ -305,7 +315,8 @@ fn saving_token_sends_right_away() {
 #[test]
 fn auth_error_notifies_once_until_token_saved() {
     let s = setup(true);
-    for _ in 0..10 {
+    // 회차가 여러 번 돌아도 계속 401이 나오게 넉넉히 넣는다.
+    for _ in 0..10_000 {
         s.fake
             .add_results
             .lock()
