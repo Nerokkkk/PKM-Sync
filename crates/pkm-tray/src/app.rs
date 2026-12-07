@@ -1,5 +1,5 @@
 //! 시험 구현의 실행 흐름: 단일 실행 확인 → 숨김 창 → 단축키 → 트레이 → UI 스레드 → 메시지 루프. (작업 카드 11)
-//! 타이머·DB·Todoist는 연결하지 않는다. 이벤트는 로그에만 남긴다.
+//! 타이머 워커, 기록 DB, Todoist 전송 스레드를 만들고 메시지 루프에서 화면에 반영한다.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::channel;
@@ -16,9 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MessageBoxW, TranslateMessage, MB_ICONERROR, MB_OK, MSG,
 };
 
+use crate::comment_sender::SenderSignal;
 use crate::hotkeys::register_all;
 use crate::log::{config_file, db_file, display_path, log, log_event, log_file, open_log_file};
 use crate::notify;
+use crate::sender_ui::SenderUi;
 use crate::single_instance::acquire_single_instance;
 use crate::startup_error;
 use crate::timer_ui::TimerUi;
@@ -79,9 +81,14 @@ fn run_loop() -> Result<(), String> {
 
     // 타이머 서비스는 워커 스레드 하나에서만 돌고, 화면은 채널로만 요청한다.
     let (service, startup) = open_timer_service()?;
-    let (mut timer, worker) = TimerUi::start(service, startup);
+    // 전송 스레드는 타이머 워커와 따로 돌고 별도 DB 연결을 쓴다. DB는 위에서 이미 열어 준비했다.
+    let mut sender = SenderUi::start(db_path()?);
+    let signal = sender.handle();
+    let (mut timer, worker) = TimerUi::start(service, startup, move || {
+        signal.signal(SenderSignal::RecordConfirmed)
+    });
     let cache = Arc::new(TaskCache::new(Arc::new(SystemClock)));
-    let ui = ui::spawn(cache, worker);
+    let ui = ui::spawn(cache, worker, sender.handle());
     notify::prepare();
     let mut tray = tray::create()?;
     let _screensaver = watcher::start();
@@ -119,7 +126,8 @@ fn run_loop() -> Result<(), String> {
             }
         }
         timer.drain(&ui);
-        tray.refresh_tooltip(timer.tooltip().as_deref());
+        sender.drain(&ui);
+        tray.refresh_tooltip(timer.tooltip().as_deref(), sender.pending());
         for command in tray.poll() {
             match command {
                 TrayCommand::OpenLog => match open_log_file() {
@@ -141,12 +149,17 @@ fn run_loop() -> Result<(), String> {
         }
     }
     timer.quit();
+    sender.stop();
     Ok(())
+}
+
+fn db_path() -> Result<std::path::PathBuf, String> {
+    db_file().ok_or_else(|| "LOCALAPPDATA가 없어 기록 DB 위치를 정할 수 없음".to_string())
 }
 
 /// 기록 DB(`%LOCALAPPDATA%\PKM Sync\pkm.db`)를 열고 타이머 서비스를 만든다(시작 점검 포함).
 fn open_timer_service() -> Result<(TimerService, Vec<focus_timer::service::UiRequest>), String> {
-    let path = db_file().ok_or("LOCALAPPDATA가 없어 기록 DB 위치를 정할 수 없음")?;
+    let path = db_path()?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("기록 DB 폴더 만들기 실패: {e}"))?;
     }

@@ -4,6 +4,7 @@
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::comment_sender::tooltip_with_pending;
 use crate::tooltip::{build_tooltip, BASE_TOOLTIP};
 
 /// 트레이 메뉴에서 고른 동작.
@@ -85,8 +86,9 @@ impl Tray {
 
 impl Tray {
     /// 툴팁을 갱신한다. 타이머가 돌고 있으면(`timer`) 그 문구를, 아니면 "마지막 이벤트"를 보여 준다.
+    /// 보내지 못한 기록(`pending`건)이 있으면 "미전송 N건"을 붙인다.
     /// 문구가 바뀌었을 때만 윈도우에 다시 쓴다. 트레이를 만든 스레드에서 부른다.
-    pub fn refresh_tooltip(&mut self, timer: Option<&str>) {
+    pub fn refresh_tooltip(&mut self, timer: Option<&str>, pending: i64) {
         let text = match timer {
             Some(text) => text.to_string(),
             None => {
@@ -94,6 +96,7 @@ impl Tray {
                 build_tooltip(last.as_ref().map(|(m, t)| (m.as_str(), t.as_str())))
             }
         };
+        let text = tooltip_with_pending(&text, pending);
         if text == self.shown_text {
             return;
         }

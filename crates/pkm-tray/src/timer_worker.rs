@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use focus_timer::service::{TimerService, UiRequest};
-use focus_timer::state_machine::TimerEvent;
+use focus_timer::state_machine::{State, TimerEvent};
 
 /// 워커에 보내는 요청.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,17 +59,27 @@ impl TimerWorker {
 
     /// `spawn`과 같고, UI 요청을 내보낼 때마다 `notify`를 부른다(받는 쪽 메시지 루프를 깨우는 용도).
     pub fn spawn_with_notify(service: TimerService, notify: impl Fn() + Send + 'static) -> Self {
-        Self::start(service, notify, HEARTBEAT_INTERVAL)
+        Self::spawn_with_hooks(service, notify, || {})
+    }
+
+    /// `spawn_with_notify`와 같고, 확인 팝업의 [기록]이 성공할 때마다 `recorded`를 부른다(전송 스레드 깨우기).
+    pub fn spawn_with_hooks(
+        service: TimerService,
+        notify: impl Fn() + Send + 'static,
+        recorded: impl Fn() + Send + 'static,
+    ) -> Self {
+        Self::start(service, notify, recorded, HEARTBEAT_INTERVAL)
     }
 
     /// `spawn`과 같고 하트비트 간격을 정한다 (테스트는 짧은 간격). 진행 중 세션이 있을 때만 하트비트를 쓴다.
     pub fn spawn_with_heartbeat(service: TimerService, interval: Duration) -> Self {
-        Self::start(service, || {}, interval)
+        Self::start(service, || {}, || {}, interval)
     }
 
     fn start(
         mut service: TimerService,
         notify: impl Fn() + Send + 'static,
+        recorded: impl Fn() + Send + 'static,
         heartbeat_interval: Duration,
     ) -> Self {
         let (tx, rx) = channel::<WorkerRequest>();
@@ -83,7 +93,13 @@ impl TimerWorker {
                 let request = rx.recv_timeout(tick);
                 match request {
                     Ok(WorkerRequest::Event(event)) => {
+                        let confirming = matches!(event, TimerEvent::Confirm { .. })
+                            && matches!(service.state(), State::Confirming(_));
                         let requests = service.handle(event);
+                        // 기록에 실패하면 확인 대기에 남는다.
+                        if confirming && !matches!(service.state(), State::Confirming(_)) {
+                            recorded();
+                        }
                         shared.store(service.elapsed_seconds(), Ordering::SeqCst);
                         let any = !requests.is_empty();
                         for ui in requests {

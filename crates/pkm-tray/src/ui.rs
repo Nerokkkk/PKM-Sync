@@ -15,6 +15,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use focus_timer::task_cache::TaskCache;
 
+use crate::comment_sender::SignalHandle;
 use crate::confirm_state::ConfirmDialog;
 use crate::confirm_window::{show_confirm, show_switch};
 use crate::log::{log, log_event};
@@ -137,12 +138,13 @@ impl Drop for UiHandle {
     }
 }
 
-/// UI 스레드를 시작한다. `cache`는 선택 팝업과 토큰 창이, `worker`는 팝업들의 선택 결과를 타이머로 보내는 데 쓴다.
-pub fn spawn(cache: Arc<TaskCache>, worker: WorkerSender) -> UiHandle {
+/// UI 스레드를 시작한다. `cache`는 선택 팝업과 토큰 창이, `worker`는 팝업들의 선택 결과를 타이머로 보내는 데,
+/// `sender`는 토큰 창이 저장 성공을 전송 스레드에 알리는 데 쓴다.
+pub fn spawn(cache: Arc<TaskCache>, worker: WorkerSender, sender: SignalHandle) -> UiHandle {
     let (tx, rx) = channel();
     let ctx_slot = Arc::new(Mutex::new(None));
     let slot = ctx_slot.clone();
-    let thread = std::thread::spawn(move || run(rx, slot, cache, worker));
+    let thread = std::thread::spawn(move || run(rx, slot, cache, worker, sender));
     UiHandle {
         remote: UiRemote { tx, ctx: ctx_slot },
         thread: Some(thread),
@@ -154,6 +156,7 @@ fn run(
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     cache: Arc<TaskCache>,
     worker: WorkerSender,
+    sender: SignalHandle,
 ) {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
@@ -177,7 +180,7 @@ fn run(
             cc.egui_ctx
                 .send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             cc.egui_ctx.request_repaint();
-            Ok(Box::new(UiApp::new(rx, cache, worker)))
+            Ok(Box::new(UiApp::new(rx, cache, worker, sender)))
         }),
     );
     if let Err(e) = result {
@@ -193,6 +196,7 @@ struct UiApp {
     state: UiState,
     cache: Arc<TaskCache>,
     worker: WorkerSender,
+    sender: SignalHandle,
     picker: Option<PickerWindow>,
     token: Option<TokenWindow>,
     /// 기록 확인 팝업의 분 입력 오류 안내.
@@ -203,12 +207,18 @@ struct UiApp {
 }
 
 impl UiApp {
-    fn new(rx: Receiver<UiCommand>, cache: Arc<TaskCache>, worker: WorkerSender) -> Self {
+    fn new(
+        rx: Receiver<UiCommand>,
+        cache: Arc<TaskCache>,
+        worker: WorkerSender,
+        sender: SignalHandle,
+    ) -> Self {
         Self {
             rx,
             state: UiState::default(),
             cache,
             worker,
+            sender,
             picker: None,
             token: None,
             confirm_error: None,
@@ -346,7 +356,7 @@ impl UiApp {
         let focus = std::mem::take(&mut self.state.focus_token);
         let window = self
             .token
-            .get_or_insert_with(|| TokenWindow::new(self.cache.clone()));
+            .get_or_insert_with(|| TokenWindow::new(self.cache.clone(), self.sender.clone()));
         if window.show(ctx, focus) {
             self.state.close_token();
             self.token = None;

@@ -29,6 +29,8 @@ pub mod notify;
 #[cfg(windows)]
 pub mod picker_window;
 #[cfg(windows)]
+pub mod sender_ui;
+#[cfg(windows)]
 pub mod shortcut;
 #[cfg(windows)]
 pub mod single_instance;
