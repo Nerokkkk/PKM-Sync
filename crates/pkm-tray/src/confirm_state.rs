@@ -28,6 +28,16 @@ impl fmt::Display for MinutesError {
     }
 }
 
+/// 확인 팝업의 버튼 (작업 카드 20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmButton {
+    Record,
+    Edit,
+    /// 일반: [버리기], 1분 미만: [저장 안 하고 종료]. 둘 다 `discard()`.
+    Discard,
+    Cancel,
+}
+
 /// 수정 분의 최댓값 (하루).
 pub const MAX_MINUTES: u32 = 1440;
 
@@ -56,6 +66,21 @@ impl ConfirmDialog {
             "{}: 실제 작업시간 {}분을 기록할까요?",
             self.request.task.title, self.request.minutes
         )
+    }
+
+    /// 작업시간이 1분 미만인 종료인지 (작업 카드 20). 이때는 질문·버튼이 다르다.
+    pub fn is_short(&self) -> bool {
+        todo!("구현: 개발자 (작업 카드 20)")
+    }
+
+    /// 보여 줄 버튼과 순서. 일반: [기록] [수정] [버리기] [취소], 1분 미만: [수정] [저장 안 하고 종료] [취소].
+    pub fn buttons(&self) -> Vec<ConfirmButton> {
+        todo!("구현: 개발자 (작업 카드 20)")
+    }
+
+    /// 버튼 문구.
+    pub fn button_label(&self, _button: ConfirmButton) -> &'static str {
+        todo!("구현: 개발자 (작업 카드 20)")
     }
 
     /// 완료 체크박스 문구.

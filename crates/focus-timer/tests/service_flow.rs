@@ -108,20 +108,26 @@ fn stop_over_60_seconds_opens_confirm_dialog_with_minutes() {
 }
 
 #[test]
-fn short_stop_shows_discard_notice_without_dialog() {
+fn short_stop_opens_confirm_dialog_instead_of_discarding() {
+    // 작업 카드 20: 60초 미만이면 자동 버림 대신 "1분 미만" 확인 팝업.
     let d = db();
     let (mut svc, clock) = open_at(&d, 0);
     svc.handle(TimerEvent::Start(stored_task("A")));
     clock.set(t(40));
     let ui = svc.handle(TimerEvent::Stop);
-    assert!(ui.contains(&UiRequest::ShowNotice {
+    assert!(!ui.contains(&UiRequest::ShowNotice {
         notice: Notice::ShortSessionDiscarded,
         persistent: false
     }));
-    assert!(!ui
+    let req = ui
         .iter()
-        .any(|r| matches!(r, UiRequest::OpenConfirmDialog(_))));
-    assert_eq!(svc.state(), &State::Idle);
+        .find_map(|r| match r {
+            UiRequest::OpenConfirmDialog(req) => Some(req.clone()),
+            _ => None,
+        })
+        .expect("확인 팝업이 없음");
+    assert_eq!(req.active_seconds, 40);
+    assert!(matches!(svc.state(), State::Confirming(_)));
 }
 
 #[test]
